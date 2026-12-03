@@ -6,7 +6,7 @@ import os
 from aiogram import Bot, Dispatcher
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from config.database import create_database, db_pool
+from config.database import create_database, db_pool, engine
 from handlers import main_handlers, reservation_handlers, map_handlers, user_handlers, queue_handlers, admin_handlers, \
     game_tetris_handlers, commands_handlers, settings_handlers, game_parking_handlers, game_race_handlers, \
     achievements_handlers, shop_handlers, game_tic_tac_toe
@@ -19,6 +19,7 @@ from middlewares.long_operation import LongOperationMiddleware
 from middlewares.my_callback_check import MyCallbackCheckMiddleware
 from middlewares.new_day_check import NewDayCheckMiddleware
 from services.bot_commands import setup_bot_commands
+from services.database_backup import MOSCOW, create_database_backup
 from services.param_service import ParamService
 from services.queue_service import QueueService
 from utils.new_day_checker import check_current_day, check_auto_karma_for_absent
@@ -44,7 +45,6 @@ async def main():
     async with db_pool() as session:
         await game_race_handlers.restore_race_deadlines(bot, session)
     logging.getLogger('apscheduler.executors.default').setLevel(logging.WARNING)
-    scheduler.start()
 
     # await insert_test_data()
 
@@ -86,7 +86,27 @@ async def main():
     #     audit_service=audit_service
     # )
 
-    await dp.start_polling(bot)
+    url = engine.url
+    sqlite_path = url.database if url.get_backend_name() == "sqlite" and not url.query.get("uri") else None
+    backup = create_database_backup(
+        bot, os.getenv("BACKUP_CHAT_ID", ""), sqlite_path, "CsiParkingBot",
+        os.getenv("BACKUP_AGE_RECIPIENT", ""),
+    )
+    if backup is not None:
+        scheduler.add_job(
+            backup.run, "cron", hour=3, minute=0, timezone=MOSCOW,
+            id="daily_database_backup", max_instances=1, misfire_grace_time=300,
+        )
+    scheduler.start()
+    try:
+        await dp.start_polling(bot, close_bot_session=False)
+    finally:
+        try:
+            if backup is not None:
+                await backup.close()
+        finally:
+            scheduler.shutdown(wait=False)
+            await bot.session.close()
 
 
 async def send_message_to_queue(bot: Bot):
