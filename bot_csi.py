@@ -19,7 +19,7 @@ from middlewares.long_operation import LongOperationMiddleware
 from middlewares.my_callback_check import MyCallbackCheckMiddleware
 from middlewares.new_day_check import NewDayCheckMiddleware
 from services.bot_commands import setup_bot_commands
-from services.database_backup import MOSCOW, create_database_backup
+from services.database_backup import create_database_backup, daily_database_backup
 from services.param_service import ParamService
 from services.queue_service import QueueService
 from utils.new_day_checker import check_current_day, check_auto_karma_for_absent
@@ -92,14 +92,10 @@ async def main():
         bot, os.getenv("BACKUP_CHAT_ID", ""), sqlite_path, "CsiParkingBot",
         os.getenv("BACKUP_AGE_RECIPIENT", ""),
     )
-    if backup is not None:
-        scheduler.add_job(
-            backup.run, "cron", hour=3, minute=0, timezone=MOSCOW,
-            id="daily_database_backup", max_instances=1, misfire_grace_time=300,
-        )
     scheduler.start()
     try:
-        await dp.start_polling(bot, close_bot_session=False)
+        async with daily_database_backup(backup):
+            await dp.start_polling(bot, close_bot_session=False)
     finally:
         try:
             if backup is not None:

@@ -16,6 +16,82 @@ from aiogram.methods import SendDocument
 from services import database_backup as backup
 
 
+class DailyBackupScheduleTests(unittest.IsolatedAsyncioTestCase):
+    async def simulate_schedule(self, start, wakeups, *, clock_after_run=None):
+        now = start
+        wakeups = iter(wakeups)
+        stop = asyncio.Event()
+        runs = []
+        timeouts = []
+
+        async def run():
+            nonlocal now
+            runs.append(now)
+            if clock_after_run is not None:
+                now = clock_after_run
+
+        async def wait_for(awaitable, timeout):
+            nonlocal now
+            awaitable.close()
+            timeouts.append(timeout)
+            try:
+                now = next(wakeups)
+            except StopIteration:
+                stop.set()
+            raise asyncio.TimeoutError
+
+        with patch.object(backup, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda _tz: now
+            with patch.object(backup.asyncio, "wait_for", side_effect=wait_for):
+                await backup._run_daily(SimpleNamespace(run=run), stop)
+        return runs, timeouts
+
+    def at(self, day, hour, minute=0, second=0, microsecond=0):
+        return datetime(2026, 12, day, hour, minute, second, microsecond, tzinfo=backup.MOSCOW)
+
+    async def test_early_timeout_waits_until_03_and_sends_once(self):
+        runs, timeouts = await self.simulate_schedule(
+            self.at(3, 2, 59, 58),
+            [self.at(3, 2, 59, 59, 999999), self.at(3, 3), self.at(3, 3, 0, 1)],
+        )
+        self.assertEqual(runs, [self.at(3, 3)])
+        self.assertGreater(timeouts[1], 0)
+        self.assertLess(timeouts[1], 1)
+
+    async def test_normal_timer_jitter_within_03_00_is_allowed(self):
+        runs, _ = await self.simulate_schedule(
+            self.at(3, 2, 59, 59), [self.at(3, 3, 0, 0, 1000)],
+        )
+        self.assertEqual(runs, [self.at(3, 3, 0, 0, 1000)])
+
+    async def test_missed_slot_is_skipped_until_next_day(self):
+        for late in [self.at(3, 3, 1), self.at(3, 10), self.at(5, 10)]:
+            with self.subTest(late=late):
+                next_slot = self.at(late.day + 1, 3)
+                runs, _ = await self.simulate_schedule(
+                    self.at(3, 2, 59, 59), [late, next_slot],
+                )
+                self.assertEqual(runs, [next_slot])
+
+    async def test_start_after_03_does_not_catch_up(self):
+        runs, _ = await self.simulate_schedule(
+            self.at(3, 3, 0, 1), [self.at(3, 10), self.at(4, 3)],
+        )
+        self.assertEqual(runs, [self.at(4, 3)])
+
+    async def test_clock_rollback_does_not_repeat_consumed_slot(self):
+        runs, _ = await self.simulate_schedule(
+            self.at(3, 2, 59, 59), [self.at(3, 3), self.at(3, 3)],
+            clock_after_run=self.at(3, 2, 59, 59),
+        )
+        self.assertEqual(runs, [self.at(3, 3)])
+
+    async def test_wait_rechecks_clock_and_stop_at_least_every_minute(self):
+        runs, timeouts = await self.simulate_schedule(self.at(3, 0), [])
+        self.assertEqual(runs, [])
+        self.assertEqual(timeouts, [60])
+
+
 class DatabaseBackupTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.addCleanup(self._close_files)

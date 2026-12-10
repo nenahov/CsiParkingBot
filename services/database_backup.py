@@ -136,14 +136,24 @@ def create_database_backup(
 
 
 async def _run_daily(job: DatabaseBackup, stop: asyncio.Event) -> None:
+    scheduled = next_backup_at(datetime.now(MOSCOW))
     while not stop.is_set():
         now = datetime.now(MOSCOW)
-        delay = (next_backup_at(now) - now).total_seconds()
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=delay)
-        except asyncio.TimeoutError:
-            if not stop.is_set():
-                await job.run()
+        delay = (scheduled - now).total_seconds()
+        if delay > 0:
+            try:
+                # Recheck wall time after waking: the system clock can change
+                # independently of asyncio's monotonic timeout clock.
+                await asyncio.wait_for(stop.wait(), timeout=min(delay, 60))
+            except asyncio.TimeoutError:
+                pass
+            continue
+
+        # A late wake-up (e.g. after suspend) must not trigger a catch-up backup.
+        if now < scheduled + timedelta(minutes=1):
+            await job.run()
+        # Consume this slot even if the clock moves backwards during the job.
+        scheduled = next_backup_at(max(datetime.now(MOSCOW), scheduled))
 
 
 @asynccontextmanager
