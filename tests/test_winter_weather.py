@@ -10,6 +10,8 @@ from utils.map_generator import (
     GARBAGE_TRUCK_ROUTE,
     PARKING_LANES,
     SNOWFALL_MULTIPLIER,
+    _draw_queue_spot_markings,
+    _draw_spot_markings,
     _winter_keep_out_areas,
     _winter_surface_mask,
 )
@@ -22,6 +24,7 @@ from utils.weather_generator import (
     make_snow_cover_layer,
     make_sun_glare_layer,
     make_winter_tint,
+    _snow_cover_parts,
 )
 
 
@@ -54,6 +57,58 @@ class WinterWeatherTests(unittest.TestCase):
         changed_frost = frost_car(car, 1, seed=56)
         self.assertEqual(first_frost.tobytes(), repeated_frost.tobytes())
         self.assertNotEqual(first_frost.tobytes(), changed_frost.tobytes())
+
+    def test_surface_covers_whole_parking_and_roads_without_covering_buildings(self):
+        surface = _winter_surface_mask()
+        # Углы и промежутки между местами/маршрутом тоже должны быть снежными.
+        for point in ((260, 215), (650, 1045), (830, 1090), (600, 800),
+                      (90, 1100), (85, 1400), (400, 1500), (920, 1425)):
+            with self.subTest(asphalt=point):
+                self.assertEqual(surface.getpixel(point), 255)
+        for point in ((600, 1200), (630, 190), (830, 600),
+                      (900, 1550), (10, 1450), (20, 20)):
+            with self.subTest(building_or_sidewalk=point):
+                self.assertEqual(surface.getpixel(point), 0)
+
+    def test_explicit_surface_covers_light_and_dark_asphalt_equally(self):
+        surface = Image.new("L", (100, 100), 0)
+        surface.paste(255, (10, 10, 90, 90))
+        masks = []
+        for color in ((30, 30, 30, 255), (220, 220, 220, 255)):
+            parts = _snow_cover_parts(
+                Image.new("RGBA", surface.size, color),
+                strength=0.6, surface_mask=surface, seed=7,
+            )
+            masks.append(parts["cover_mask"])
+            self.assertGreater(parts["cover_mask"].getpixel((50, 50)), 170)
+            self.assertEqual(parts["cover_mask"].getpixel((5, 5)), 0)
+            self.assertEqual(parts["drift"].getchannel("A").getpixel((5, 5)), 0)
+        self.assertEqual(masks[0].tobytes(), masks[1].tobytes())
+
+    def test_ruts_do_not_darken_parking_bays_or_leave_surface(self):
+        surface = Image.new("L", (100, 100), 0)
+        surface.paste(255, (10, 10, 90, 90))
+        parts = _snow_cover_parts(
+            Image.new("RGBA", surface.size, (45, 50, 55, 255)),
+            lanes=(((0, 50), (100, 50)),),
+            keep_out=((40, 20, 60, 80),),
+            surface_mask=surface, seed=1,
+        )
+        self.assertEqual(parts["rut_mask"].getpixel((50, 37)), 0)
+        self.assertEqual(parts["rut_mask"].getpixel((5, 37)), 0)
+        self.assertGreater(parts["rut_mask"].getpixel((25, 37)), 0)
+
+    def test_winter_markings_composite_over_snow_instead_of_erasing_it(self):
+        for draw_markings, point in (
+                (_draw_spot_markings, (440, 299)),
+                (_draw_queue_spot_markings, (200, 1600)),
+        ):
+            with self.subTest(renderer=draw_markings.__name__):
+                overlay = Image.new("RGBA", (941, 1672), (225, 235, 245, 255))
+                draw_markings(overlay, winter_strength=1)
+                red, green, blue, alpha = overlay.getpixel(point)
+                self.assertEqual(alpha, 255)
+                self.assertGreater(red, 225)
 
     def test_falling_snow_is_reproducible_per_frame_seed(self):
         base = Image.new("RGBA", (180, 240), (40, 45, 50, 255))

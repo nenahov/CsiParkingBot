@@ -2,7 +2,9 @@ import asyncio
 import hashlib
 import math
 import random
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -208,24 +210,23 @@ def _winter_keep_out_areas():
 
 
 def _winter_surface_mask():
-    """Mask the drivable/parking surface of map3.png.
-
-    The luminance check in weather_generator still follows the painted
-    asphalt edges, while this mask prevents similarly dark roofs, trees and
-    decorations elsewhere on the new illustrated map from being snowed over.
-    """
+    """Весь асфальт map3/map_gta2, независимо от мест и маршрутов машин."""
     mask = Image.new("L", parking_img.size, 0)
     draw = ImageDraw.Draw(mask)
-
-    # Main roads, including the lower queue road and the left access road.
-    draw.line(GARBAGE_TRUCK_ROUTE, fill=255, width=138, joint="curve")
-    draw.rectangle((0, 1360, parking_img.width, 1635), fill=255)
-
-    # Parking bays are snow-covered too; only the rut layer excludes them.
-    for x0, y0, x1, y1 in _winter_keep_out_areas():
-        draw.rectangle((x0 - 5, y0 - 5, x1 + 5, y1 + 5), fill=255)
-
-    return mask.filter(ImageFilter.GaussianBlur(3))
+    # Контур идёт внутри бордюра, огибает мусорную площадку, ступеньки
+    # справа и нижнее здание. Проезды соединены с парковкой, без швов.
+    draw.polygon((
+        (204, 194), (316, 194), (316, 158), (594, 158),
+        (594, 246), (684, 246), (684, 272), (712, 272),
+        (712, 410), (759, 410), (759, 540), (808, 540),
+        (808, 684), (856, 684), (856, 1118), (186, 1118),
+        (120, 1180), (120, 1368), (799, 1368),
+        (799, 1398), (941, 1398), (941, 1456),
+        (800, 1456), (790, 1470), (790, 1615),
+        (31, 1615), (45, 1034), (199, 1034),
+    ), fill=255)
+    # Только сглаживаем кромку; широкое размытие залезает на крыши.
+    return mask.filter(ImageFilter.GaussianBlur(0.7))
 
 
 def _weather_static_seed(temp, weather, desc):
@@ -243,17 +244,23 @@ def _weather_static_seed(temp, weather, desc):
     return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
 
 
-def _draw_queue_spot_markings(overlay):
+def _draw_queue_spot_markings(overlay, winter_strength=0):
     """Восемь смежных мест без номеров, открытых со стороны дороги сверху."""
-    draw = ImageDraw.Draw(overlay)
+    markings = Image.new("RGBA", overlay.size) if winter_strength > 0 else overlay
+    draw = ImageDraw.Draw(markings)
     left = dx + QUEUE_SPOT_X
     top = dy + QUEUE_SPOT_Y
     right = left + QUEUE_SPOT_COUNT * SPOT_WIDTH
-    color = (245, 245, 245, 190)
-    draw.line((left, top + SPOT_HEIGHT, right, top + SPOT_HEIGHT), fill=color, width=2)
-    for index in range(QUEUE_SPOT_COUNT + 1):
-        x = left + index * SPOT_WIDTH
-        draw.line((x, top, x, top + SPOT_HEIGHT), fill=color, width=2)
+    strokes = [((245, 245, 245, 190), 2)]
+    if winter_strength > 0:
+        strokes.insert(0, ((85, 111, 139, round(110 * winter_strength)), 4))
+    for color, width in strokes:
+        draw.line((left, top + SPOT_HEIGHT, right, top + SPOT_HEIGHT), fill=color, width=width)
+        for index in range(QUEUE_SPOT_COUNT + 1):
+            x = left + index * SPOT_WIDTH
+            draw.line((x, top, x, top + SPOT_HEIGHT), fill=color, width=width)
+    if winter_strength > 0:
+        overlay.alpha_composite(markings)
 
 
 def _queue_cars(queue_entries):
@@ -306,7 +313,51 @@ def _winter_strength(temp, weather):
     return 0
 
 snowman_img = Image.open("./pics/snowman.png").convert("RGBA")
-parking_img = Image.open("./pics/map3.png").convert("RGBA")
+parking_img = Image.open("./pics/map_gta2.png").convert("RGBA")
+
+MAP_TIMEZONE = timezone(timedelta(hours=3), "MSK")
+MAP_DAY_START_HOUR = 9
+MAP_DAY_END_HOUR = 18
+MAP_BACKGROUND_FILES = {
+    ("clear", "day"): "map_gta2.png",
+    ("clear", "night"): "map_gta2_clear_twilight.png",
+    ("winter", "day"): "map_gta2_winter_day.png",
+    ("winter", "night"): "map_gta2_winter_twilight.png",
+    ("rain", "day"): "map_gta2_rain_day.png",
+    ("rain", "night"): "map_gta2_rain_twilight.png",
+}
+
+
+def _map_time_of_day(now=None):
+    """Вне дневного интервала используем подложку с включённым освещением."""
+    now = now or datetime.now(MAP_TIMEZONE)
+    if now.tzinfo is not None:
+        now = now.astimezone(MAP_TIMEZONE)
+    return "day" if MAP_DAY_START_HOUR <= now.hour < MAP_DAY_END_HOUR else "night"
+
+
+@lru_cache(maxsize=6)
+def _load_map_background(condition, time_of_day):
+    path = Path(__file__).resolve().parent.parent / "pics" / MAP_BACKGROUND_FILES[condition, time_of_day]
+    with Image.open(path) as source:
+        background = source.convert("RGBA")
+    if background.size != parking_img.size:
+        raise ValueError(f"Размер подложки {path.name}: {background.size}, ожидался {parking_img.size}")
+    return background
+
+
+def get_map_background(temp, weather, time_of_day=None):
+    """Выбирает одну из шести подложек; кэшированные изображения не изменяем."""
+    time_of_day = _map_time_of_day() if time_of_day is None else time_of_day
+    if time_of_day not in ("day", "night"):
+        raise ValueError("time_of_day должен быть 'day' или 'night'")
+    if _winter_strength(temp, weather) > 0:
+        condition = "winter"
+    elif weather.get("rain_drop_count", 0) > 0:
+        condition = "rain"
+    else:
+        condition = "clear"
+    return _load_map_background(condition, time_of_day)
 
 try:
     temperature_font = ImageFont.truetype("arialbd.ttf", 68)
@@ -331,7 +382,9 @@ async def generate_parking_map(parking_spots,
                                is_test: bool = False,
                                weather_override: tuple = None,
                                labels_above_cars: bool = False,
-                               queue_entries=None):
+                               queue_entries=None,
+                               time_of_day: str = None):
+    """Карта с погодной подложкой; time_of_day='day'/'night' переопределяет часы МСК."""
     overlay = Image.new("RGBA", parking_img.size, (0, 0, 0, 0))
     if weather_override is not None:
         temp, weather, desc = weather_override
@@ -339,7 +392,10 @@ async def generate_parking_map(parking_spots,
         temp, weather, desc = await WeatherService().get_weather_string(day)
     else:
         temp, weather, desc = await WeatherService().get_weather_test(day)
-    sun_alpha = weather.get("sun_alpha", 0)
+    time_of_day = _map_time_of_day() if time_of_day is None else time_of_day
+    background = get_map_background(temp, weather, time_of_day)
+    is_night = time_of_day == "night"
+    sun_alpha = 0 if is_night else weather.get("sun_alpha", 0)
     winter_strength = _winter_strength(temp, weather)
     static_seed = _weather_static_seed(temp, weather, desc)
     # Солнце рисуем вначале, дождь, снег и туман — в конце
@@ -351,18 +407,19 @@ async def generate_parking_map(parking_spots,
         )
         overlay = Image.alpha_composite(overlay, sun_layer)
         if winter_strength == 0:
-            overlay = Image.alpha_composite(overlay, make_sun_warmth_layer(parking_img))
+            overlay = Image.alpha_composite(overlay, make_sun_warmth_layer(background))
 
     if winter_strength > 0:
         overlay = Image.alpha_composite(
             overlay,
             make_snow_cover_layer(
-                parking_img,
+                background,
                 winter_strength,
                 PARKING_LANES,
                 _winter_keep_out_areas(),
                 seed=static_seed,
                 surface_mask=_winter_surface_mask(),
+                precovered=True,
                 debug_dir=(
                         weather.get("debug_winter_masks_dir")
                         or ("pics/temp" if weather.get("debug_winter_masks") else None)
@@ -404,8 +461,8 @@ async def generate_parking_map(parking_spots,
 
     if not labels_above_cars:
         _draw_spot_labels(overlay)
-    _draw_spot_markings(overlay)
-    _draw_queue_spot_markings(overlay)
+    _draw_spot_markings(overlay, winter_strength)
+    _draw_queue_spot_markings(overlay, winter_strength)
     parked_cars.extend(_queue_cars(list(queue_entries or ())))
     for car_index, car_x, car_y, car_rotate in parked_cars:
         _draw_parked_car(
@@ -456,8 +513,8 @@ async def generate_parking_map(parking_spots,
             num_clouds=weather.get("num_clouds", 0),
             cloud_size_range=weather.get("cloud_size_range", (100, 200)),
             opacity=weather.get("cloud_opacity", 100),
-            cloud_color=weather.get("cloud_color", (255, 255, 255)),
-            shadow_color=weather.get("shadow_color", (72, 88, 112)),
+            cloud_color=(100, 117, 148) if is_night else weather.get("cloud_color", (255, 255, 255)),
+            shadow_color=(24, 33, 53) if is_night else weather.get("shadow_color", (72, 88, 112)),
             seed=static_seed + 7001,
         )
         overlay = Image.alpha_composite(overlay, cloud_layer)
@@ -488,9 +545,12 @@ async def generate_parking_map(parking_spots,
         )
 
     # Температура и значок остаются читаемыми поверх любых погодных эффектов.
-    _draw_temperature(overlay, temp, weather.get("icon", ""))
+    icon = weather.get("icon", "")
+    if is_night:
+        icon = {"☀": "🌙", "⛅️": "☁️", "🌥️": "☁️", "🌦️": "🌧️"}.get(icon, icon)
+    _draw_temperature(overlay, temp, icon)
 
-    result = Image.alpha_composite(parking_img, overlay)
+    result = Image.alpha_composite(background, overlay)
 
     return result
 
@@ -512,16 +572,24 @@ def _draw_temperature(overlay, temp, icon):
         draw.text((icon_x, 25), text=icon, font=emoji_font, embedded_color=True)
 
 
-def _draw_spot_markings(overlay):
+def _draw_spot_markings(overlay, winter_strength=0):
     """Рисует светлую разметку всех 74 мест."""
-    draw = ImageDraw.Draw(overlay)
-    for spot_id in range(1, 75):
-        layout = get_spot_layout(spot_id)
-        if layout is None:
-            continue
-        x, y, car_x, car_y, car_rotate = layout
-        w, h = _spot_size(spot_id)
-        _draw_spot_edges(draw, spot_id, x, y, w, h)
+    markings = Image.new("RGBA", overlay.size) if winter_strength > 0 else overlay
+    draw = ImageDraw.Draw(markings)
+    strokes = [((245, 245, 245, 190), 2)]
+    if winter_strength > 0:
+        # Белая краска на снегу читается благодаря тонкой холодной кромке.
+        strokes.insert(0, ((85, 111, 139, round(110 * winter_strength)), 4))
+    for color, width in strokes:
+        for spot_id in range(1, 75):
+            layout = get_spot_layout(spot_id)
+            if layout is None:
+                continue
+            x, y, car_x, car_y, car_rotate = layout
+            w, h = _spot_size(spot_id)
+            _draw_spot_edges(draw, spot_id, x, y, w, h, color=color, width=width)
+    if winter_strength > 0:
+        overlay.alpha_composite(markings)
 
 
 def _draw_spot_labels(overlay):
@@ -578,10 +646,8 @@ def _spot_opening(spot_id):
     return "bottom"
 
 
-def _draw_spot_edges(draw, spot_id, x, y, w, h):
+def _draw_spot_edges(draw, spot_id, x, y, w, h, color=(245, 245, 245, 190), width=2):
     """Рисует грани серии смежных мест один раз, без щелей и двойных швов."""
-    color = (245, 245, 245, 190)
-    width = 2
     if 65 <= spot_id <= 68:
         draw.line((x, y, x + w, y), fill=color, width=width)
         # draw.line((x, y, x, y + h), fill=color, width=width)

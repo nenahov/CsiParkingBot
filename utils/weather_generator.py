@@ -507,6 +507,7 @@ def _snow_cover_parts(
         surface_mask=None,
 ):
     """Build the winter surface layers and masks for rendering/debugging."""
+    strength = max(0.0, min(1.0, strength))
     rng = random.Random(seed)
     gray = base.convert("L")
     size = gray.size
@@ -520,25 +521,32 @@ def _snow_cover_parts(
             else max(0, round((138 - p) * 255 / 56))
         )
     )
-    asphalt = raw_asphalt
     if surface_mask is not None:
-        asphalt = ImageChops.multiply(asphalt, surface_mask.convert("L"))
+        # Геометрия надёжнее яркости: светлый асфальт, тени и пиксельная
+        # текстура карты должны покрываться снегом одинаково, без дыр.
+        asphalt = surface_mask.convert("L")
+    else:
+        asphalt = raw_asphalt
 
-    cover_alpha = int(195 * strength)
-    noise = _low_frequency_noise(size, rng=rng)
-    cover_mask = noise.point(lambda p, a=cover_alpha: int(a * (0.82 + 0.18 * p / 255)))
+    # Утрамбованный снег остаётся сплошным даже в ясный морозный день.
+    # Два масштаба фактуры: мягкие наносы и мелкая снежная крупа.
+    cover_alpha = round(245 * strength ** 0.45)
+    broad_noise = _low_frequency_noise(size, cell=65, rng=rng)
+    grain = _low_frequency_noise(size, cell=3, rng=rng)
+    noise = ImageChops.blend(broad_noise, grain, 0.22)
+    cover_mask = noise.point(lambda p, a=cover_alpha: round(a * (0.90 + 0.10 * p / 255)))
     cover_mask = ImageChops.multiply(cover_mask, asphalt)
-    cover = Image.new("RGBA", size, (226, 232, 242, 0))
+    cover = Image.new("RGBA", size, (231, 240, 249, 0))
     cover.putalpha(cover_mask)
 
     edge = ImageChops.subtract(
-        raw_asphalt,
-        raw_asphalt.filter(ImageFilter.MinFilter(9)),
+        asphalt,
+        asphalt.filter(ImageFilter.MinFilter(31)),
     )
-    if surface_mask is not None:
-        edge = ImageChops.multiply(edge, surface_mask.convert("L"))
-    edge = edge.filter(ImageFilter.GaussianBlur(4))
-    drift_alpha = int(110 * strength)
+    edge = edge.filter(ImageFilter.GaussianBlur(5))
+    edge = ImageChops.multiply(edge, asphalt)
+    edge = ImageChops.multiply(edge, broad_noise.point(lambda p: 150 + round(105 * p / 255)))
+    drift_alpha = round(195 * strength ** 0.5)
     drift = Image.new("RGBA", size, (245, 248, 255, 0))
     drift.putalpha(edge.point(lambda p, a=drift_alpha: int(a * p / 255)))
 
@@ -558,8 +566,9 @@ def _snow_cover_parts(
     text = ImageChops.multiply(bright, asphalt.filter(ImageFilter.MaxFilter(15)))
     halo_mask = ImageChops.subtract(text.filter(ImageFilter.MaxFilter(5)), text)
     halo_mask = halo_mask.filter(ImageFilter.GaussianBlur(0.8))
+    halo_mask = ImageChops.multiply(halo_mask, asphalt)
     halo = Image.new("RGBA", size, (45, 55, 70, 0))
-    halo.putalpha(halo_mask.point(lambda p: int(170 * p / 255)))
+    halo.putalpha(halo_mask.point(lambda p: int(170 * strength * p / 255)))
 
     return {
         "surface_mask": (
@@ -601,8 +610,9 @@ def make_snow_cover_layer(
         seed=None,
         surface_mask=None,
         debug_dir=None,
+        precovered=False,
 ):
-    """Снег на асфальте: неровный покров, сугробы по краям и колеи."""
+    """Снежный покров и колеи; precovered оставляет только колеи на готовом снегу."""
     parts = _snow_cover_parts(
         base,
         strength,
@@ -613,6 +623,13 @@ def make_snow_cover_layer(
     )
     if debug_dir:
         save_winter_debug_masks(parts, debug_dir)
+
+    if precovered:
+        # Снег уже нарисован на сезонной подложке: сохраняем его фактуру,
+        # синий сумеречный свет и огни. Накладываем только следы движения.
+        ruts = Image.new("RGBA", base.size, (70, 86, 111, 0))
+        ruts.putalpha(parts["rut_mask"])
+        return ruts
 
     layer = Image.alpha_composite(parts["cover"], parts["drift"])
     layer = Image.alpha_composite(layer, parts["ruts"])
@@ -746,6 +763,7 @@ def add_snow(
 async def generate_weather_samples(output_dir: str = "pics/temp") -> None:
     """
     Строит карту парковки для каждого типа погоды и сохраняет PNG в pics/temp.
+    Для каждого примера случайно выбирает день или ночь.
     Отрисовка та же, что в utils.map_generator.generate_parking_map.
     Запускать из корня проекта: python -m utils.weather_generator
     """
@@ -794,6 +812,7 @@ async def generate_weather_samples(output_dir: str = "pics/temp") -> None:
     ))
 
     for code, temp, weather in samples:
+        time_of_day = random.choice(("day", "night"))
         img = await generate_parking_map(
             spots,
             None,
@@ -801,10 +820,11 @@ async def generate_weather_samples(output_dir: str = "pics/temp") -> None:
             weather_override=(temp, weather, code),
             labels_above_cars=False,
             queue_entries=queue_entries,
+            time_of_day=time_of_day,
         )
         path = os.path.join(output_dir, f"weather_{code}.png")
         img.save(path)
-        print(path)
+        print(f"{path} ({time_of_day})")
 
 
 if __name__ == "__main__":
