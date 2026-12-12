@@ -1,6 +1,7 @@
 import math
 import os
 import random
+from functools import lru_cache
 from typing import Union
 
 from PIL import Image, ImageChops
@@ -43,10 +44,11 @@ def make_sun_glare_layer(size, center=None, max_alpha=120, radius=None):
         ]
         draw.ellipse(bbox, fill=alpha)
 
+    alpha_mask = alpha_mask.filter(ImageFilter.GaussianBlur(radius * 0.02 / render_scale))
     alpha_mask = alpha_mask.resize(size, Image.Resampling.LANCZOS)
     layer = Image.new("RGBA", size, (255, 255, 200, 0))
     layer.putalpha(alpha_mask)
-    return layer.filter(ImageFilter.GaussianBlur(radius * 0.02))
+    return layer
 
 
 def add_edge_fade_mask(layer, sunny_segs, seg_count=3):
@@ -352,8 +354,37 @@ SNOW_LAYERS = [
 ]
 
 
+@lru_cache(maxsize=1024)
+def _snowflake(width, height, color, alpha, tail_x, tail_y, line_width, opacity_scale, head_blur, trail_blur):
+    """Размываем только маленький спрайт. Одинаковые снежинки используем и в следующих кадрах."""
+    pad = 2 + math.ceil(3 * max(head_blur, trail_blur))
+    size = width + 2 * pad + abs(tail_x), height + 2 * pad + tail_y
+    head = Image.new("RGBA", size)
+    draw = ImageDraw.Draw(head)
+    left, top = pad + max(0, -tail_x), pad + tail_y
+    right, bottom = left + width - 1, top + height - 1
+    if tail_y:
+        draw.ellipse((left - 1, top - 1, right + 1, bottom + 1), fill=(90, 105, 125, int(alpha * .35)))
+    draw.ellipse((left, top, right, bottom), fill=(*color, alpha))
+    if head_blur:
+        head = head.filter(ImageFilter.GaussianBlur(head_blur))
+    if tail_y:
+        trail = Image.new("RGBA", size)
+        draw = ImageDraw.Draw(trail)
+        x, y = (left + right) / 2, (top + bottom) / 2
+        start = (x, y)
+        for t in (1 / 3, 2 / 3, 1):
+            end = (x + tail_x * t, y - tail_y * t)
+            draw.line((start, end), fill=(*color, min(255, int((55 - 45 * t) * opacity_scale))), width=line_width)
+            start = end
+        if trail_blur:
+            trail = trail.filter(ImageFilter.GaussianBlur(trail_blur))
+        head = Image.alpha_composite(trail, head)
+    return head, left, top
+
+
 def _draw_falling_snow_layer(
-        image_size,
+        snow,
         count,
         flake_size_range,
         size_multiplier,
@@ -367,58 +398,27 @@ def _draw_falling_snow_layer(
         blur_scale,
         rng=None,
 ):
-    """Рисует каждую частицу один раз: отдельный след, затем компактную голову."""
+    """Случайные позиции и размеры на каждом плане, без полноэкранных фильтров."""
     rng = rng or random
-    head_layer = Image.new("RGBA", image_size, (0, 0, 0, 0))
-    trail_layer = Image.new("RGBA", image_size, (0, 0, 0, 0))
-    heads = ImageDraw.Draw(head_layer)
-    trails = ImageDraw.Draw(trail_layer)
-    w, h = image_size
+    w, h = snow.size
 
     for _ in range(count):
         x = rng.uniform(-10, w + 10)
         y = rng.uniform(-10, h + 10)
         flake_size = rng.uniform(*flake_size_range) * rng.uniform(*size_multiplier)
-        alpha = min(255, int(rng.randint(*alpha_range) * opacity_scale))
+        # Шаг яркости ограничивает число вариантов спрайта в кэше.
+        alpha = min(255, 16 * round(rng.randint(*alpha_range) * opacity_scale / 16))
         particle_wind = wind + rng.uniform(-0.06, 0.06)
-
-        min_trail, max_trail = trail_length_range
-        if max_trail > 0:
-            trail_length = rng.uniform(min_trail, max_trail)
-            segments = 3
-            line_width = max(1, round(flake_size * 0.22))
-            for segment in range(segments):
-                t0 = segment / segments
-                t1 = (segment + 1) / segments
-                x0 = x - particle_wind * trail_length * t0
-                y0 = y - trail_length * t0
-                x1 = x - particle_wind * trail_length * t1
-                y1 = y - trail_length * t1
-                trail_alpha = min(255, int((55 - 45 * t1) * opacity_scale))
-                trails.line(
-                    (x0, y0, x1, y1),
-                    fill=(*color, trail_alpha),
-                    width=line_width,
-                )
-
+        length = rng.uniform(*trail_length_range) if trail_length_range[1] else 0
         rx = flake_size * rng.uniform(0.55, 0.85)
         ry = flake_size * rng.uniform(0.70, 1.05)
-        if max_trail > 0:
-            heads.ellipse(
-                (x - rx - 1, y - ry - 1, x + rx + 1, y + ry + 1),
-                fill=(90, 105, 125, int(alpha * 0.35)),
-            )
-        heads.ellipse((x - rx, y - ry, x + rx, y + ry), fill=(*color, alpha))
-
-    if trail_blur > 0 and blur_scale > 0:
-        trail_layer = trail_layer.filter(
-            ImageFilter.GaussianBlur(radius=trail_blur * blur_scale)
+        left, top = int(x - rx), int(y - ry)
+        sprite, dx, dy = _snowflake(
+            int(x + rx) - left + 1, int(y + ry) - top + 1, color, alpha,
+            round(-particle_wind * length), round(length), max(1, round(flake_size * 0.22)),
+            opacity_scale, head_blur * blur_scale, trail_blur * blur_scale,
         )
-    if head_blur > 0 and blur_scale > 0:
-        head_layer = head_layer.filter(
-            ImageFilter.GaussianBlur(radius=head_blur * blur_scale)
-        )
-    return Image.alpha_composite(trail_layer, head_layer)
+        snow.alpha_composite(sprite, (left - dx, top - dy))
 
 
 def _low_frequency_noise(size, cell=24, rng=None):
@@ -498,6 +498,22 @@ def _draw_lane_ruts(size, lanes, strength, rng=None):
     return layer.filter(ImageFilter.GaussianBlur(2))
 
 
+def _masked_lane_ruts(size, lanes, strength, asphalt, keep_out, rng=None):
+    ruts = _draw_lane_ruts(size, lanes, strength, rng=rng)
+    alpha = ruts.getchannel("A")
+    if asphalt is not None:
+        alpha = ImageChops.multiply(alpha, asphalt)
+    spots = Image.new("L", size, 0)
+    if keep_out:
+        draw = ImageDraw.Draw(spots)
+        for rect in keep_out:
+            draw.rectangle(rect, fill=255)
+        allowed = ImageChops.invert(spots.filter(ImageFilter.GaussianBlur(2)))
+        alpha = ImageChops.multiply(alpha, allowed)
+    ruts.putalpha(alpha)
+    return ruts, spots
+
+
 def _snow_cover_parts(
         base,
         strength=1.0,
@@ -550,17 +566,7 @@ def _snow_cover_parts(
     drift = Image.new("RGBA", size, (245, 248, 255, 0))
     drift.putalpha(edge.point(lambda p, a=drift_alpha: int(a * p / 255)))
 
-    ruts = _draw_lane_ruts(size, lanes, strength, rng=rng)
-    rut_bands = ruts.split()
-    rut_alpha = ImageChops.multiply(rut_bands[3], asphalt)
-    if keep_out:
-        spots = Image.new("L", size, 0)
-        spots_draw = ImageDraw.Draw(spots)
-        for rect in keep_out:
-            spots_draw.rectangle(rect, fill=255)
-        allowed = ImageChops.invert(spots.filter(ImageFilter.GaussianBlur(2)))
-        rut_alpha = ImageChops.multiply(rut_alpha, allowed)
-    ruts = Image.merge("RGBA", (*rut_bands[:3], rut_alpha))
+    ruts, spots = _masked_lane_ruts(size, lanes, strength, asphalt, keep_out, rng)
 
     bright = gray.point(lambda p: 255 if p > 200 else 0)
     text = ImageChops.multiply(bright, asphalt.filter(ImageFilter.MaxFilter(15)))
@@ -579,8 +585,8 @@ def _snow_cover_parts(
         "asphalt_mask": asphalt,
         "cover_mask": cover_mask,
         "edge_mask": edge,
-        "keep_out_mask": spots if keep_out else Image.new("L", size, 0),
-        "rut_mask": rut_alpha,
+        "keep_out_mask": spots,
+        "rut_mask": ruts.getchannel("A"),
         "cover": cover,
         "drift": drift,
         "ruts": ruts,
@@ -613,27 +619,25 @@ def make_snow_cover_layer(
         precovered=False,
 ):
     """Снежный покров и колеи; precovered оставляет только колеи на готовом снегу."""
-    parts = _snow_cover_parts(
-        base,
-        strength,
-        lanes,
-        keep_out,
-        seed,
-        surface_mask,
-    )
-    if debug_dir:
-        save_winter_debug_masks(parts, debug_dir)
+    if precovered and not debug_dir:
+        # На зимних подложках снег и сугробы уже есть. Не строим их маски.
+        tracks, _ = _masked_lane_ruts(
+            base.size, lanes, strength, surface_mask, keep_out, random.Random(seed),
+        )
+        rut_mask = tracks.getchannel("A")
+    else:
+        parts = _snow_cover_parts(base, strength, lanes, keep_out, seed, surface_mask)
+        if debug_dir:
+            save_winter_debug_masks(parts, debug_dir)
+        if not precovered:
+            layer = Image.alpha_composite(parts["cover"], parts["drift"])
+            layer = Image.alpha_composite(layer, parts["ruts"])
+            return Image.alpha_composite(layer, parts["halo"])
+        rut_mask = parts["rut_mask"]
 
-    if precovered:
-        # Снег уже нарисован на сезонной подложке: сохраняем его фактуру,
-        # синий сумеречный свет и огни. Накладываем только следы движения.
-        ruts = Image.new("RGBA", base.size, (70, 86, 111, 0))
-        ruts.putalpha(parts["rut_mask"])
-        return ruts
-
-    layer = Image.alpha_composite(parts["cover"], parts["drift"])
-    layer = Image.alpha_composite(layer, parts["ruts"])
-    return Image.alpha_composite(layer, parts["halo"])
+    ruts = Image.new("RGBA", base.size, (70, 86, 111, 0))
+    ruts.putalpha(rut_mask)
+    return ruts
 
 
 def make_winter_tint(size, strength):
@@ -707,7 +711,7 @@ def add_snow(
         snow_blur: float = 1.5,
         seed: int = None,
 ) -> Image.Image:
-    """Накладывает снег тремя слоями частиц с отдельными головами и следами."""
+    """Накладывает снег в несколько планов с разными размерами и следами частиц."""
     if isinstance(img, str):
         base = Image.open(img).convert("RGBA")
     else:
@@ -740,8 +744,8 @@ def add_snow(
             else min(remaining_count, round(requested_count * share))
         )
         remaining_count -= layer_count
-        layer = _draw_falling_snow_layer(
-            base.size,
+        _draw_falling_snow_layer(
+            snow,
             layer_count,
             snow_size_range,
             size_mul,
@@ -755,7 +759,6 @@ def add_snow(
             blur_scale,
             rng,
         )
-        snow = Image.alpha_composite(snow, layer)
 
     return Image.alpha_composite(base, snow)
 
@@ -800,16 +803,8 @@ async def generate_weather_samples(output_dir: str = "pics/temp") -> None:
     # Минус в температуре рисует снег вместо капель, без снеговика
     samples.append(("10_frost", "-4°", dict(weather_map["10"])))
     samples.append(("11_lightning", "+12°", {**weather_map["11"], "lightning_chance": 1.0}))
-    samples.append((
-        "01_winter",
-        "-12°",
-        {**weather_map["01"], "debug_winter_masks_dir": output_dir},
-    ))
-    samples.append((
-        "04_winter",
-        "-5°",
-        {**weather_map["04"], "debug_winter_masks_dir": output_dir},
-    ))
+    samples.append(("01_winter", "-12°", dict(weather_map["01"])))
+    samples.append(("04_winter", "-5°", dict(weather_map["04"])))
 
     for code, temp, weather in samples:
         time_of_day = random.choice(("day", "night"))

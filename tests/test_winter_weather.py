@@ -13,7 +13,7 @@ from utils.map_generator import (
     _draw_queue_spot_markings,
     _draw_spot_markings,
     _winter_keep_out_areas,
-    _winter_surface_mask,
+    _road_surface_mask,
 )
 from utils.weather_generator import (
     SNOW_LAYERS,
@@ -32,7 +32,7 @@ class WinterWeatherTests(unittest.TestCase):
     def test_winter_geometry_uses_current_map_route(self):
         self.assertEqual(PARKING_LANES, (GARBAGE_TRUCK_ROUTE,))
 
-        surface = _winter_surface_mask()
+        surface = _road_surface_mask()
         self.assertEqual(surface.size, (941, 1672))
         self.assertEqual(surface.getpixel((1000 % surface.width, 1425)), 255)
         self.assertGreater(surface.getpixel((340, 600)), 0)
@@ -59,7 +59,7 @@ class WinterWeatherTests(unittest.TestCase):
         self.assertNotEqual(first_frost.tobytes(), changed_frost.tobytes())
 
     def test_surface_covers_whole_parking_and_roads_without_covering_buildings(self):
-        surface = _winter_surface_mask()
+        surface = _road_surface_mask()
         # Углы и промежутки между местами/маршрутом тоже должны быть снежными.
         for point in ((260, 215), (650, 1045), (830, 1090), (600, 800),
                       (90, 1100), (85, 1400), (400, 1500), (920, 1425)):
@@ -97,6 +97,16 @@ class WinterWeatherTests(unittest.TestCase):
         self.assertEqual(parts["rut_mask"].getpixel((50, 37)), 0)
         self.assertEqual(parts["rut_mask"].getpixel((5, 37)), 0)
         self.assertGreater(parts["rut_mask"].getpixel((25, 37)), 0)
+
+    def test_precovered_ruts_match_full_render_even_at_road_and_bay_edges(self):
+        base = Image.new("RGBA", (100, 100), (165, 190, 225, 255))
+        surface = Image.new("L", base.size)
+        surface.paste(255, (10, 10, 90, 90))
+        options = dict(lanes=(((0, 50), (100, 50)),), keep_out=((40, 20, 60, 80),),
+                       surface_mask=surface, strength=0.6, seed=7)
+        fast = make_snow_cover_layer(base, precovered=True, **options)
+        reference = _snow_cover_parts(base, **options)
+        self.assertEqual(fast.getchannel("A").tobytes(), reference["rut_mask"].tobytes())
 
     def test_winter_markings_composite_over_snow_instead_of_erasing_it(self):
         for draw_markings, point in (

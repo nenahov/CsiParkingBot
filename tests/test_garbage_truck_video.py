@@ -16,12 +16,14 @@ class GarbageTruckVideoTests(unittest.TestCase):
             base = Image.new("RGBA", (5, 4), (10, 20, 30, 255))
             visited = []
 
-            async def draw_truck(index, overlay, frames):
+            async def draw_truck(index, overlay, frames, headlights):
+                self.assertTrue(headlights)
                 self.assertEqual(frames, [0, 1, 2])
                 visited.append(index)
                 overlay.putpixel((1, 1), (50 + index, 0, 0, 255))
 
             with (
+                patch("scripts.garbage_truck_video._map_time_of_day", return_value="night"),
                 patch("scripts.garbage_truck_video.make_garbage_truck_frames", return_value=[0, 1, 2]) as route,
                 patch("scripts.garbage_truck_video.generate_parking_map",
                       new_callable=AsyncMock, return_value=base) as make_map,
@@ -35,6 +37,7 @@ class GarbageTruckVideoTests(unittest.TestCase):
             route.assert_called_once_with(20)
             self.assertEqual(visited, [0, 1, 2])
             self.assertEqual(make_map.await_count, 1)
+            self.assertEqual(make_map.call_args.kwargs["time_of_day"], "night")
             self.assertEqual(writer_class.call_args.args[:3], (str(destination), (6, 4), 20))
             frames = [call.args[0] for call in
                       writer_class.return_value.__enter__.return_value.write_frame.call_args_list]

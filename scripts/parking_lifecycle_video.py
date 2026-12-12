@@ -21,13 +21,13 @@ from PIL import Image, ImageOps
 from utils.video_writer import VideoWriter as FFMPEG_VideoWriter
 
 from services.weather_service import WeatherService
-from utils.cars_generator import cars_count, draw_car_with_shadow, get_car
+from utils.cars_generator import cars_count, get_car
 from utils.map_generator import (
     GARBAGE_TRUCK_CAR_INDEX, MAP_TIMEZONE,
     QUEUE_SPOT_COUNT, QUEUE_SPOT_X, QUEUE_SPOT_Y, SPOT_HEIGHT, SPOT_WIDTH,
-    ParkingWeatherRenderer, _car_shadow_settings, _interpolate_route,
+    ParkingWeatherRenderer, draw_parking_vehicle, _interpolate_route,
     _map_time_of_day, _weather_static_seed, _winter_strength,
-    draw_reservation_cones, generate_parking_map, get_spot_layout, make_garbage_truck_frames,
+    draw_headlights, draw_reservation_cones, generate_parking_map, get_spot_layout, make_garbage_truck_frames,
     ParkingCarSelection,
 )
 from utils.weather_generator import LIGHTNING_CHANCE, frost_car
@@ -323,8 +323,7 @@ class ParkingLifecycleVideoPreview:
         # Тень и обледенение кэшируются вместе со спрайтом каждого направления.
         pad = 24
         layer = Image.new("RGBA", (sprite.width + pad * 2, sprite.height + pad * 2))
-        sx, sy, blur = _car_shadow_settings(self._winter, self._sun_alpha)
-        draw_car_with_shadow(sprite, layer, pad, pad, shadow_dx=sx, shadow_dy=sy, blur_radius=blur)
+        draw_parking_vehicle(layer, sprite, (pad, pad), self._winter, self._sun_alpha)
         return layer
 
     def _draw_vehicle(self, canvas, car, pose):
@@ -391,6 +390,8 @@ class ParkingLifecycleVideoPreview:
                     scene = parked_scene.copy()
                     for car, pose in state.moving:
                         self._draw_vehicle(scene, car, pose)
+                        if lighting == "night":
+                            draw_headlights(scene, pose, car.scale)
                     frame = weather_renderer.render(
                         scene, index, lightning_chance=1.0 if lightning.flash(index) else 0.0,
                     ).convert("RGB")

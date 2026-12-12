@@ -206,6 +206,7 @@ class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
                 patch("scripts.parking_lifecycle_video.ParkingWeatherRenderer.create",
                       new_callable=AsyncMock, return_value=renderer),
                 patch.object(preview, "_draw_vehicle"),
+                patch("scripts.parking_lifecycle_video.draw_headlights") as lights,
                 patch("scripts.parking_lifecycle_video.draw_reservation_cones") as cones,
                 patch("scripts.parking_lifecycle_video.FFMPEG_VideoWriter") as writer,
             ):
@@ -217,6 +218,8 @@ class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
             lighting.assert_called_once()
             base.assert_awaited_once()
             cones.assert_called_once_with(base.return_value, (4, 74))
+            expected_lights = [(pose, car.scale) for state in preview.iter_frames() for car, pose in state.moving]
+            self.assertEqual([call.args[1:] for call in lights.call_args_list], expected_lights)
             self.assertFalse(base.call_args.kwargs["random_cars"])
             self.assertFalse(base.call_args.kwargs["render_weather"])
             self.assertEqual(base.call_args.kwargs["time_of_day"], "night")

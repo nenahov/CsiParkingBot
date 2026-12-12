@@ -7,12 +7,13 @@ from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter, ImageOps
 
 from models.driver import Driver
 from models.parking_spot import ParkingSpot, SpotStatus
 from services.weather_service import WeatherService
-from utils.cars_generator import get_car, draw_car_with_shadow, cars_count
+from utils.cars_generator import get_car, cars_count
 from utils.weather_generator import make_sun_glare_layer, make_rain_layer, get_clouds_layer, add_snow, \
     LIGHTNING_CHANCE, make_snow_cover_layer, make_winter_tint, frost_car, make_sun_warmth_layer, \
     make_fog_layer
@@ -248,7 +249,8 @@ def _winter_keep_out_areas():
     return areas
 
 
-def _winter_surface_mask():
+@lru_cache(maxsize=1)
+def _road_surface_mask():
     """Весь асфальт map3/map_gta2, независимо от мест и маршрутов машин."""
     mask = Image.new("L", parking_img.size, 0)
     draw = ImageDraw.Draw(mask)
@@ -406,6 +408,21 @@ def _map_time_of_day(now=None):
     return "day" if MAP_DAY_START_HOUR <= now.hour < MAP_DAY_END_HOUR else "night"
 
 
+def _draw_entrance(background):
+    """Продлеваем проезд до правого края парковки на уровне маршрута y=1425."""
+    # Берём текстуру с той же полосы движения, сохраняя цвет, снег и мокрый
+    # асфальт конкретной подложки. Мягкие края стыкуются с дорогой с обеих сторон.
+    road = background.crop((510, 1393, 646, 1458))
+    mask = Image.new("L", road.size)
+    draw = ImageDraw.Draw(mask)
+    draw.rectangle((17, 0, 111, 64), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(6))
+    # У верхнего тротуара продолжаем бордюр вдоль проезда.
+    curb = background.crop((712, 1362, 778, 1370))
+    background.paste(road, (754, 1393), mask)
+    background.paste(curb, (798, 1392))
+
+
 @lru_cache(maxsize=6)
 def _load_map_background(condition, time_of_day):
     path = Path(__file__).resolve().parent.parent / "pics" / MAP_BACKGROUND_FILES[condition, time_of_day]
@@ -413,6 +430,7 @@ def _load_map_background(condition, time_of_day):
         background = source.convert("RGBA")
     if background.size != parking_img.size:
         raise ValueError(f"Размер подложки {path.name}: {background.size}, ожидался {parking_img.size}")
+    _draw_entrance(background)
     return background
 
 
@@ -428,6 +446,15 @@ def get_map_background(temp, weather, time_of_day=None):
     else:
         condition = "clear"
     return _load_map_background(condition, time_of_day)
+
+
+@lru_cache(maxsize=3)
+def _winter_ruts(strength):
+    # На готовом снегу геометрия колей одинакова днём и ночью.
+    return make_snow_cover_layer(
+        parking_img, strength, PARKING_LANES, _winter_keep_out_areas(),
+        surface_mask=_road_surface_mask(), precovered=True,
+    )
 
 
 class ParkingWeatherRenderer:
@@ -450,16 +477,20 @@ class ParkingWeatherRenderer:
             weather.get("num_clouds", 0) >= 40 and self.rain_count == 0 and self.snow_count == 0
         ))
         if weather.get("num_clouds", 0) > 0 and not is_fog:
+            # Для мягких облаков достаточно трети разрешения карты.
+            cloud_size = tuple(max(1, side // 3) for side in size)
+            cloud_range = weather.get("cloud_size_range", (100, 200))
             clouds = get_clouds_layer(
-                self.below_precipitation,
+                Image.new("RGBA", cloud_size),
                 num_clouds=weather["num_clouds"],
-                cloud_size_range=weather.get("cloud_size_range", (100, 200)),
-                opacity=weather.get("cloud_opacity", 100),
+                cloud_size_range=tuple(max(2, round(side / 3)) for side in cloud_range),
+                opacity=round(weather.get("cloud_opacity", 100) * (0.28 if is_night else 0.35)),
+                blur_radius=7, shadow_offset=(5, 6), shadow_opacity=22, shadow_blur_radius=9,
                 cloud_color=(100, 117, 148) if is_night else weather.get("cloud_color", (255, 255, 255)),
                 shadow_color=(24, 33, 53) if is_night else weather.get("shadow_color", (72, 88, 112)),
                 seed=self.static_seed + 7001,
             )
-            self.below_precipitation = Image.alpha_composite(self.below_precipitation, clouds)
+            self.below_precipitation.alpha_composite(clouds.resize(size, Image.Resampling.BILINEAR))
         winter_strength = _winter_strength(temp, weather)
         if winter_strength > 0:
             sunny = not is_night and weather.get("sun_alpha", 0) > 0
@@ -546,30 +577,25 @@ async def generate_parking_map(parking_spots,
     if sun_alpha > 0:
         sun_layer = make_sun_glare_layer(
             (overlay.width, overlay.height),
-            center=(overlay.width * .15, overlay.height * .82),
-            max_alpha=sun_alpha,
+            center=(overlay.width * .15, overlay.height * .18),
+            max_alpha=round(sun_alpha * 0.26),
+            radius=round(overlay.height * 0.72),
         )
         overlay = Image.alpha_composite(overlay, sun_layer)
         if winter_strength == 0:
-            overlay = Image.alpha_composite(overlay, make_sun_warmth_layer(background))
+            overlay.alpha_composite(make_sun_warmth_layer(background, max_alpha=round(sun_alpha * 0.06)))
 
     if winter_strength > 0:
-        overlay = Image.alpha_composite(
-            overlay,
-            make_snow_cover_layer(
-                background,
-                winter_strength,
-                PARKING_LANES,
-                _winter_keep_out_areas(),
-                seed=static_seed,
-                surface_mask=_winter_surface_mask(),
-                precovered=True,
-                debug_dir=(
-                        weather.get("debug_winter_masks_dir")
-                        or ("pics/temp" if weather.get("debug_winter_masks") else None)
-                ),
-            ),
-        )
+        debug_dir = weather.get("debug_winter_masks_dir") or (
+            "pics/temp" if weather.get("debug_winter_masks") else None)
+        if debug_dir:
+            tracks = make_snow_cover_layer(
+                background, winter_strength, PARKING_LANES, _winter_keep_out_areas(),
+                seed=static_seed, surface_mask=_road_surface_mask(), precovered=True, debug_dir=debug_dir,
+            )
+        else:
+            tracks = _winter_ruts(winter_strength)
+        overlay.alpha_composite(tracks)
 
     selection = select_map_cars(parking_spots, queue_entries, use_spot_status, random_cars, reservations_data)
     parked_cars = []
@@ -625,6 +651,7 @@ async def generate_parking_map(parking_spots,
             winter_strength,
             sun_alpha,
             frost_seed=static_seed + GARBAGE_TRUCK_CAR_INDEX,
+            headlights=is_night,
         )
 
     if render_weather:
@@ -764,7 +791,7 @@ def _traffic_cone():
     """Маленький спрайт с резиновым основанием и светоотражающей полосой."""
     cone = Image.new("RGBA", (24, 24))
     draw = ImageDraw.Draw(cone)
-    draw.polygon([(3, 15), (14, 6), (23, 8), (20, 19), (9, 22)], fill=(12, 14, 20, 110))
+    draw.polygon([(3, 15), (16, 14), (23, 18), (23, 23), (7, 23)], fill=(12, 14, 20, 110))
     draw.rounded_rectangle((1, 14, 20, 22), radius=2, fill="#241f22")
     draw.rounded_rectangle((2, 14, 19, 20), radius=2, fill="#ed5413")
     draw.line((3, 20, 18, 20), fill="#ffab49")
@@ -808,23 +835,27 @@ def _draw_parked_car(
     car_image = car_image.rotate(car_rotate, expand=True)
     if winter_strength > 0:
         car_image = frost_car(car_image, winter_strength, seed=frost_seed)
-    shadow_dx, shadow_dy, shadow_blur = _car_shadow_settings(winter_strength, sun_alpha)
-    draw_car_with_shadow(
-        car_image,
-        overlay,
-        dx + car_x,
-        dy + car_y,
-        shadow_dx=shadow_dx,
-        shadow_dy=shadow_dy,
-        blur_radius=shadow_blur,
-    )
+    draw_parking_vehicle(overlay, car_image, (dx + car_x, dy + car_y), winter_strength, sun_alpha)
 
 
-def _car_shadow_settings(winter_strength, sun_alpha):
+def draw_parking_vehicle(overlay, sprite, position, winter_strength, sun_alpha):
+    """Свет падает сверху слева. Смещаем тень уже повёрнутого спрайта в координатах карты."""
     if sun_alpha > 0:
-        # Короткий сдвиг: длинная тень выглядит так, будто машина висит над землёй.
-        return (2, -2, 3) if winter_strength > 0 else (4, -5, 4)
-    return 7, -7, 10
+        sx, sy, blur = 5, 6, 2
+        opacity = 0.75
+    else:
+        # Ночью и при рассеянном свете тень короче и мягче.
+        sx, sy, blur = 3, 4, 4
+        opacity = 0.55
+    opacity *= 1 - 0.4 * winter_strength
+    pad = 3 * blur
+    alpha = ImageOps.expand(sprite.getchannel("A"), border=pad)
+    alpha = alpha.filter(ImageFilter.GaussianBlur(blur))
+    shadow = Image.new("RGBA", alpha.size, (3, 6, 12, 0))
+    shadow.putalpha(alpha.point(lambda value: round(value * opacity)))
+    x, y = position
+    overlay.alpha_composite(shadow, (x + sx - pad, y + sy - pad))
+    overlay.alpha_composite(sprite, position)
 
 
 async def add_snowman(overlay, seed=None):
@@ -850,6 +881,44 @@ async def add_snowman(overlay, seed=None):
     return overlay
 
 
+@lru_cache(maxsize=2)
+def _headlight_mask(scale):
+    """Два расходящихся пучка света. Машина в локальных координатах смотрит вверх."""
+    y, x = np.mgrid[:160, :160]
+    distance = 144 - y
+    spread = 4 + 0.21 * np.maximum(distance, 0)
+    falloff = np.clip(1 - distance / 140, 0, 1) ** 1.6
+    intensity = np.zeros_like(x, dtype=float)
+    for side in (-1, 1):
+        offset = x - 80 - side * 15 * scale
+        beam = np.exp(-0.5 * ((offset - side * distance * 0.08) / spread) ** 2)
+        intensity += np.where(distance >= 0, 130 * beam * falloff, 0)
+        # Яркая линза фары и короткий ореол у бампера.
+        intensity += 165 * np.exp(-((offset / 4) ** 2 + (distance / 2) ** 2))
+        intensity += 65 * np.exp(-(offset ** 2 + distance ** 2) / 75)
+    return Image.fromarray(np.minimum(intensity, 255).astype(np.uint8))
+
+
+@lru_cache(maxsize=144)
+def _rotated_headlights(scale, angle):
+    return _headlight_mask(scale).rotate(angle, expand=True, resample=Image.Resampling.BILINEAR)
+
+
+def draw_headlights(canvas, pose, scale):
+    """Свет направлен по капоту и при езде задним ходом. За пределами дороги его нет."""
+    cx, cy, angle = pose
+    angle = round(angle / 5) * 5 % 360
+    mask = _rotated_headlights(scale, angle)
+    # Линзы находятся на 64 пикселя ниже центра маски и у переднего края спрайта.
+    offset = 64 + 44 * scale
+    x = round(cx - math.sin(math.radians(angle)) * offset - mask.width / 2)
+    y = round(cy - math.cos(math.radians(angle)) * offset - mask.height / 2)
+    road = _road_surface_mask().crop((x, y, x + mask.width, y + mask.height))
+    light = Image.new("RGBA", mask.size, (255, 244, 200, 0))
+    light.putalpha(ImageChops.multiply(mask, road))
+    canvas.alpha_composite(light, (x, y))
+
+
 async def add_garbage_truck(
         frame_index,
         overlay,
@@ -857,6 +926,7 @@ async def add_garbage_truck(
         sun_alpha=0,
         frost_seed=None,
         frames=garbage_truck_frames,
+        headlights=False,
 ):
     garbage_truck = get_car(GARBAGE_TRUCK_CAR_INDEX)
     frame = frames[frame_index % len(frames)]
@@ -865,11 +935,9 @@ async def add_garbage_truck(
         garbage_truck = frost_car(garbage_truck, winter_strength, seed=frost_seed)
     pos = (round(dx + frame[0] - garbage_truck.width / 2),
            round(dy + frame[1] - garbage_truck.height / 2))
-    shadow_dx, shadow_dy, shadow_blur = _car_shadow_settings(winter_strength, sun_alpha)
-    draw_car_with_shadow(
-        garbage_truck, overlay, *pos,
-        shadow_dx=shadow_dx, shadow_dy=shadow_dy, blur_radius=shadow_blur,
-    )
+    draw_parking_vehicle(overlay, garbage_truck, pos, winter_strength, sun_alpha)
+    if headlights:
+        draw_headlights(overlay, frame, 1.0)
 
 
 def get_status(driver: Driver, reservations_data, spot: ParkingSpot, use_spot_status: bool):
