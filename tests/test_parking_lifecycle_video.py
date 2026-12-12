@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from scripts.parking_lifecycle_video import (
-    LightningSchedule, ParkingLifecycleVideoPreview,
+    LightningSchedule, ParkingLifecycleVideoPreview, ParkingVideoFrame,
 )
+from services.weather_service import WeatherService
+from utils import map_generator as maps
 from utils.map_generator import ParkingWeatherRenderer, ParkingCarSelection, get_spot_layout
 
 
@@ -133,6 +135,41 @@ class ParkingLifecycleTests(unittest.TestCase):
 
 
 class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_evening_forecast_changes_both_video_background_and_temperature(self):
+        forecasts = [
+            {"dt_txt": "2026-12-13 00:00:00", "main": {"temp": 4}, "weather": [{"icon": "01n"}]},
+            {"dt_txt": "2026-12-13 12:00:00", "main": {"temp": -3}, "weather": [{"icon": "01d"}]},
+        ]
+        with (
+            tempfile.TemporaryDirectory() as output_dir,
+            patch("services.weather_service.requests.get") as request,
+            patch.object(maps, "get_map_background", wraps=maps.get_map_background) as background,
+            patch.object(maps, "_draw_temperature", wraps=maps._draw_temperature) as temperature,
+            patch("scripts.parking_lifecycle_video.FFMPEG_VideoWriter"),
+        ):
+            request.return_value.json.return_value = {"list": forecasts}
+            preview = ParkingLifecycleVideoPreview(
+                Path(output_dir) / "preview.mp4", car_selection=ParkingCarSelection(),
+                day=date(2026, 12, 13), time_of_day="night",
+            )
+            with patch.object(preview, "iter_frames", return_value=[ParkingVideoFrame("empty", ())]):
+                await preview.create_mp4()
+        request.assert_called_once()
+        self.assertEqual(background.call_args.args[0].strip(), "-3°")
+        self.assertEqual(temperature.call_args.args[1].strip(), "-3°")
+        self.assertGreater(preview._winter, 0)
+
+    async def test_late_evening_uses_first_available_forecast_if_today_is_over(self):
+        with patch("services.weather_service.requests.get") as request:
+            request.return_value.json.return_value = {"list": [
+                {"dt_txt": "2026-12-13 00:00:00", "main": {"temp": -3}, "weather": [{"icon": "13n"}]},
+                {"dt_txt": "2026-12-13 12:00:00", "main": {"temp": 4}, "weather": [{"icon": "01d"}]},
+            ]}
+            temp, weather, _ = await WeatherService().get_weather_string(date(2026, 12, 12))
+        request.assert_called_once()
+        self.assertEqual(temp.strip(), "-3°")
+        self.assertGreater(weather["snow_count"], 0)
+
     async def test_cancelled_render_stops_before_writing_and_closes_encoder(self):
         cancel_event = Event()
         cancel_event.set()

@@ -68,6 +68,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         worker.assert_awaited_once()
         self.assertIs(worker.call_args.args[0], render_parking_video)
         self.assertEqual(worker.call_args.args[2], self.selection)
+        self.assertEqual(worker.call_args.args[3], self.day)
         self.load_scene.assert_awaited_once_with(session, self.day)
         message.answer.assert_awaited_once()
         message.answer_animation.assert_awaited_once()
@@ -128,7 +129,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         cancel_events = []
 
-        async def render(_, cancel_event, selection):
+        async def render(_, cancel_event, selection, day):
             cancel_events.append(cancel_event)
             started.set()
             await asyncio.Future()
@@ -148,11 +149,13 @@ class ParkingVideoWorkerTests(unittest.TestCase):
     def test_worker_returns_bytes_and_removes_temporary_file(self):
         paths = []
         instance = SimpleNamespace(frame_count=25, fps=20)
+        day = date(2026, 12, 13)
 
         def constructor(path, **kwargs):
             paths.append(path)
             self.assertEqual(kwargs["max_video_bytes"], PARKING_VIDEO_MAX_BYTES)
             self.assertEqual(kwargs["width"], 470)
+            self.assertEqual(kwargs["day"], day)
 
             async def create():
                 path.write_bytes(b"video-bytes")
@@ -162,7 +165,7 @@ class ParkingVideoWorkerTests(unittest.TestCase):
             return instance
 
         with patch("services.parking_video_service.ParkingLifecycleVideoPreview", side_effect=constructor):
-            result = render_parking_video(Event(), ParkingCarSelection())
+            result = render_parking_video(Event(), ParkingCarSelection(), day)
         self.assertEqual(result.data, b"video-bytes")
         self.assertEqual(result.duration, 2)
         self.assertFalse(Path(paths[0]).exists())
@@ -179,7 +182,7 @@ class ParkingVideoWorkerTests(unittest.TestCase):
             patch("services.parking_video_service.ParkingLifecycleVideoPreview", side_effect=constructor),
             self.assertRaises(OSError),
         ):
-            render_parking_video(Event(), ParkingCarSelection())
+            render_parking_video(Event(), ParkingCarSelection(), date(2026, 12, 13))
         self.assertFalse(Path(paths[0]).parent.exists())
 
 
