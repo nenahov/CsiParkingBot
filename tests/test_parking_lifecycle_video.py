@@ -47,6 +47,23 @@ class ParkingLifecycleTests(unittest.TestCase):
             if state.phase == "parking_departures":
                 self.assertFalse(any(key.startswith("queue-") for key in keys))
 
+    def test_truck_passes_bins_reverses_waits_and_drives_on(self):
+        for fps in (10, 20, 60):
+            with self.subTest(fps=fps):
+                preview = ParkingLifecycleVideoPreview(spot_ids=(), fps=fps, speed=700)
+                poses = preview.truck.poses
+                stop = poses.index((642, 298, 180))
+                passed = poses.index((642, 365, 180))
+                self.assertLess(passed, stop - 1)
+                for first, second in zip(poses[passed:stop], poses[passed + 1:stop + 1]):
+                    self.assertEqual((second[0], second[2]), (642, 180))
+                    self.assertLess(second[1], first[1])
+                departure = stop + 2 * fps
+                self.assertEqual(poses[stop:departure], (poses[stop],) * (2 * fps))
+                self.assertGreater(poses[departure][1], poses[stop][1])
+                self.assertEqual(poses[departure][2], 180)
+                self.assertEqual(poses[-1][:2], (1000, 1425))
+
     def test_arrival_and_departure_meet_parked_position_without_teleporting(self):
         preview = ParkingLifecycleVideoPreview(spot_ids=(1, 18, 35, 52, 65, 66, 69), queue_count=2)
         for car in (*preview.parking_cars, *preview.queue_cars):
@@ -168,7 +185,8 @@ class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as output_dir:
             preview = ParkingLifecycleVideoPreview(
                 Path(output_dir) / "preview.mp4", fps=2, speed=5000,
-                spot_ids=[1], queue_count=1, pause_seconds=0, day=date(2026, 12, 12),
+                car_selection=ParkingCarSelection(((1, 9),), (42,), (4, 74)),
+                pause_seconds=0, day=date(2026, 12, 12),
             )
             rendered_indices = []
             lightning_chances = []
@@ -188,6 +206,7 @@ class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
                 patch("scripts.parking_lifecycle_video.ParkingWeatherRenderer.create",
                       new_callable=AsyncMock, return_value=renderer),
                 patch.object(preview, "_draw_vehicle"),
+                patch("scripts.parking_lifecycle_video.draw_reservation_cones") as cones,
                 patch("scripts.parking_lifecycle_video.FFMPEG_VideoWriter") as writer,
             ):
                 service.return_value.get_weather_string = AsyncMock(
@@ -197,6 +216,7 @@ class ParkingLifecycleRenderingTests(unittest.IsolatedAsyncioTestCase):
             service.return_value.get_weather_string.assert_awaited_once_with(date(2026, 12, 12))
             lighting.assert_called_once()
             base.assert_awaited_once()
+            cones.assert_called_once_with(base.return_value, (4, 74))
             self.assertFalse(base.call_args.kwargs["random_cars"])
             self.assertFalse(base.call_args.kwargs["render_weather"])
             self.assertEqual(base.call_args.kwargs["time_of_day"], "night")

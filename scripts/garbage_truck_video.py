@@ -9,9 +9,9 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
-from utils.video_writer import VideoWriter as FFMPEG_VideoWriter
 
-from utils.map_generator import add_garbage_truck, garbage_truck_frames, generate_parking_map
+from utils.map_generator import add_garbage_truck, make_garbage_truck_frames, generate_parking_map
+from utils.video_writer import VideoWriter as FFMPEG_VideoWriter
 
 
 class GarbageTruckVideoPreview:
@@ -20,6 +20,7 @@ class GarbageTruckVideoPreview:
     def __init__(self, output_path="pics/temp/garbage_truck_route.mp4", fps=20):
         self.output_path = Path(output_path)
         self.fps = fps
+        self.frames = make_garbage_truck_frames(fps)
 
     async def create_mp4(self):
         # Сухая погода и пустая парковка позволяют видеть только движение мусоровоза.
@@ -40,9 +41,9 @@ class GarbageTruckVideoPreview:
                 pixel_format="yuv420p",
                 ffmpeg_params=["-movflags", "faststart"],
         ) as writer:
-            for frame_index in range(len(garbage_truck_frames)):
+            for frame_index in range(len(self.frames)):
                 overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-                await add_garbage_truck(frame_index, overlay)
+                await add_garbage_truck(frame_index, overlay, frames=self.frames)
                 frame = Image.alpha_composite(base, overlay).convert("RGB")
                 if pad_right or pad_bottom:
                     frame = ImageOps.expand(frame, border=(0, 0, pad_right, pad_bottom))
@@ -52,5 +53,6 @@ class GarbageTruckVideoPreview:
 
 
 if __name__ == "__main__":
-    result = asyncio.run(GarbageTruckVideoPreview().create_mp4())
-    print(f"Создано видео: {result.resolve()} ({len(garbage_truck_frames)} кадров)")
+    preview = GarbageTruckVideoPreview()
+    result = asyncio.run(preview.create_mp4())
+    print(f"Создано видео: {result.resolve()} ({len(preview.frames)} кадров)")

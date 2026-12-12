@@ -48,12 +48,12 @@ async def _generate_and_send_video(message: Message, car_selection):
     or_f(Command("parking_video"), F.text.regexp(r"(?i)^\s*видео\s+парковки\s*[.!]?\s*$")),
     flags={"check_driver": True},
 )
-async def parking_video_command(message: Message, session):
+async def parking_video_command(message: Message, session, current_day):
     global _video_task
     if _video_task is not None and not _video_task.done():
         await message.answer("Видео парковки уже готовится. Новую генерацию можно запустить после завершения.")
         return
-    car_selection = await load_parking_car_selection(session)
+    car_selection = await load_parking_car_selection(session, current_day)
     # Пока читали БД, другой запрос мог уже запустить генерацию.
     if _video_task is not None and not _video_task.done():
         await message.answer("Видео парковки уже готовится. Новую генерацию можно запустить после завершения.")

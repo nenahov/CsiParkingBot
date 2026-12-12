@@ -23,11 +23,11 @@ from utils.video_writer import VideoWriter as FFMPEG_VideoWriter
 from services.weather_service import WeatherService
 from utils.cars_generator import cars_count, draw_car_with_shadow, get_car
 from utils.map_generator import (
-    GARBAGE_TRUCK_CAR_INDEX, GARBAGE_TRUCK_ROUTE, MAP_TIMEZONE,
+    GARBAGE_TRUCK_CAR_INDEX, MAP_TIMEZONE,
     QUEUE_SPOT_COUNT, QUEUE_SPOT_X, QUEUE_SPOT_Y, SPOT_HEIGHT, SPOT_WIDTH,
     ParkingWeatherRenderer, _car_shadow_settings, _interpolate_route,
     _map_time_of_day, _weather_static_seed, _winter_strength,
-    generate_parking_map, get_spot_layout,
+    draw_reservation_cones, generate_parking_map, get_spot_layout, make_garbage_truck_frames,
     ParkingCarSelection,
 )
 from utils.weather_generator import LIGHTNING_CHANCE, frost_car
@@ -159,10 +159,11 @@ class ParkingLifecycleVideoPreview:
         self._set_selection(selection)
         self.truck = VideoVehicle(
             "garbage-truck", GARBAGE_TRUCK_CAR_INDEX,
-            tuple(_interpolate_route(GARBAGE_TRUCK_ROUTE, self.speed / self.fps)), 1.0,
+            tuple(make_garbage_truck_frames(self.fps, self.speed)), 1.0,
         )
 
     def _set_selection(self, selection):
+        self.reserved_spot_ids = selection.reserved_spot_ids
         # 65 ставим первым: для его разворота ещё свободны нижние боковые места.
         order = [65, *range(69, 75), *range(1, 65), 66, 67, 68]
         cars = dict(selection.parking)
@@ -332,14 +333,14 @@ class ParkingLifecycleVideoPreview:
         canvas.alpha_composite(sprite, (round(x - sprite.width / 2), round(y - sprite.height / 2)))
 
     async def create_mp4(self):
+        day = self.day or datetime.now(MAP_TIMEZONE).date()
         if self._needs_snapshot:
             from config.database import db_pool
             from services.parking_map_scene import load_parking_car_selection
             async with db_pool() as session:
-                self._set_selection(await load_parking_car_selection(session))
+                self._set_selection(await load_parking_car_selection(session, day))
             self._needs_snapshot = False
         lighting = self.time_of_day or _map_time_of_day()
-        day = self.day or datetime.now(MAP_TIMEZONE).date()
         # Единственный запрос прогноза на весь ролик, включая его паузы.
         forecast = self.weather_override
         if forecast is None:
@@ -354,6 +355,7 @@ class ParkingLifecycleVideoPreview:
             [], {}, None, weather_override=(temp, weather, desc), time_of_day=lighting,
             queue_entries=[], random_cars=False, render_weather=False,
         )
+        draw_reservation_cones(base, self.reserved_spot_ids)
         weather_renderer = await ParkingWeatherRenderer.create(base.size, temp, weather, desc, lighting)
         lightning = LightningSchedule(self.fps, weather.get("lightning_chance", LIGHTNING_CHANCE),
                                       self.seed + 1009)

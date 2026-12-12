@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -23,7 +23,8 @@ def fake_message():
 
 class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.selection = ParkingCarSelection(((1, 9), (28, 15)), (42,))
+        self.day = date(2026, 12, 12)
+        self.selection = ParkingCarSelection(((1, 9), (28, 15)), (42,), (18,))
         self.scene_patch = patch.object(handlers, "load_parking_car_selection", new_callable=AsyncMock,
                                        return_value=self.selection)
         self.load_scene = self.scene_patch.start()
@@ -58,7 +59,8 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(handlers.asyncio, "to_thread", new_callable=AsyncMock,
                          return_value=ParkingVideo(b"encoded-mp4", 123)) as worker,
         ):
-            await handlers.parking_video_command(message, AsyncMock())
+            session = AsyncMock()
+            await handlers.parking_video_command(message, session, self.day)
             task = handlers._video_task
             self.assertIsNotNone(task)
             await task
@@ -66,7 +68,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         worker.assert_awaited_once()
         self.assertIs(worker.call_args.args[0], render_parking_video)
         self.assertEqual(worker.call_args.args[2], self.selection)
-        self.load_scene.assert_awaited_once()
+        self.load_scene.assert_awaited_once_with(session, self.day)
         message.answer.assert_awaited_once()
         message.answer_animation.assert_awaited_once()
         message.answer_video.assert_not_awaited()
@@ -90,10 +92,10 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(handlers, "ChatActionSender"),
             patch.object(handlers.asyncio, "to_thread", side_effect=render) as worker,
         ):
-            await handlers.parking_video_command(message, AsyncMock())
+            await handlers.parking_video_command(message, AsyncMock(), self.day)
             await started.wait()
             # Первый рендер ещё работает, обработчик уже вернул управление.
-            await handlers.parking_video_command(second, AsyncMock())
+            await handlers.parking_video_command(second, AsyncMock(), self.day)
             worker.assert_awaited_once()
             self.assertIn("уже готовится", second.answer.call_args.args[0])
             second.answer_animation.assert_not_awaited()
@@ -114,7 +116,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
                              side_effect=None if fail_upload else OSError("render failed")),
                 self.assertLogs(handlers.logger, level="ERROR"),
             ):
-                await handlers.parking_video_command(message, AsyncMock())
+                await handlers.parking_video_command(message, AsyncMock(), self.day)
                 await handlers._video_task
                 await asyncio.sleep(0)
             self.assertEqual(message.answer.await_count, 2)
@@ -135,7 +137,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
             patch.object(handlers, "ChatActionSender"),
             patch.object(handlers.asyncio, "to_thread", side_effect=render),
         ):
-            await handlers.parking_video_command(message, AsyncMock())
+            await handlers.parking_video_command(message, AsyncMock(), self.day)
             await started.wait()
             await handlers.stop_parking_video()
         self.assertTrue(cancel_events[0].is_set())

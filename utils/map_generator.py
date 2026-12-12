@@ -2,10 +2,10 @@ import asyncio
 import hashlib
 import math
 import random
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from dataclasses import dataclass
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -48,16 +48,23 @@ COLORS = {
 GARBAGE_TRUCK_CAR_INDEX = 32
 GARBAGE_TRUCK_STEP = 20
 GARBAGE_TRUCK_TURN_CUT = 24
+GARBAGE_TRUCK_STOP_SECONDS = 2
 
-# Координаты центров машины непосредственно на map3.png; начало и конец — за картой.
-GARBAGE_TRUCK_ROUTE = (
+# Координаты центров машины. Начало и конец — за картой.
+_TRUCK_APPROACH = (
     (1000, 1425), (850, 1425), (140, 1425), (75, 1380),
     (85, 1100), (160, 1082), (340, 1060), (336, 833),
-    (340, 300), (400, 270), (605, 270), (637, 334),
-    (610, 404), (607, 1062), (557, 1103), (137, 1100),
+    (340, 300), (400, 272), (623, 272),
+)
+_TRUCK_AFTER_TURN = (642, 365)
+_TRUCK_AT_BINS = (642, 298)  # Задний край кузова в двух пикселях от бордюра.
+_TRUCK_DEPARTURE = (_TRUCK_AT_BINS, (642, 325), (610, 404), (610, 450))
+_TRUCK_EXIT = (
+    (607, 1062), (557, 1103), (137, 1100),
     (80, 1138), (80, 1400), (170, 1420), (700, 1425),
     (1000, 1425),
 )
+GARBAGE_TRUCK_ROUTE = _TRUCK_APPROACH + (_TRUCK_AFTER_TURN,) + _TRUCK_DEPARTURE + _TRUCK_EXIT
 
 
 def _interpolate_route(points, step):
@@ -107,7 +114,38 @@ def _interpolate_route(points, step):
     return frames
 
 
-garbage_truck_frames = _interpolate_route(GARBAGE_TRUCK_ROUTE, GARBAGE_TRUCK_STEP)
+def make_garbage_truck_frames(fps=20, speed=400):
+    """Проезд мимо баков, подача задним ходом, погрузка и продолжение объезда."""
+    frames = _interpolate_route(_TRUCK_APPROACH, speed / fps)
+    # По дуге идёт задняя ось. При повороте вокруг центра длинный кузов
+    # срезал бы угол через контейнеры. Кабина выносится на свободный участок.
+    start_x, start_y = _TRUCK_APPROACH[-1]
+    turn_x, turn_y = _TRUCK_AFTER_TURN
+    radius = ((turn_y - start_y) + (turn_x - start_x)) / 2
+    axle_offset = turn_y - start_y - radius
+    turn_length = math.pi / 2 * math.hypot(radius, axle_offset)
+    steps = max(6, math.ceil(turn_length * fps / min(speed, 130)))
+    for i in range(1, steps + 1):
+        angle = math.pi / 2 * i / steps
+        sin, cos = math.sin(angle), math.cos(angle)
+        x = start_x + radius * sin - axle_offset * (1 - cos)
+        y = start_y + radius * (1 - cos) + axle_offset * sin
+        frames.append((round(x), round(y), 270 - math.degrees(angle)))
+
+    # Меняем направление движения, сохраняя ориентацию кабины.
+    x, stop_y = _TRUCK_AT_BINS
+    distance = turn_y - stop_y
+    steps = max(4, math.ceil(distance * fps / min(speed, 75)))
+    for i in range(1, steps + 1):
+        frames.append((x, stop_y + round(distance * (1 - i / steps)), 180))
+    frames.extend([frames[-1]] * max(0, round(fps * GARBAGE_TRUCK_STOP_SECONDS) - 1))
+    frames.extend(_interpolate_route(_TRUCK_DEPARTURE, min(speed, 150) / fps)[1:])
+    frames.extend(_interpolate_route((_TRUCK_DEPARTURE[-1],) + _TRUCK_EXIT, speed / fps)[1:])
+    return frames
+
+
+# На статичной карте один шаг соответствует нажатию «Обновить».
+garbage_truck_frames = make_garbage_truck_frames(fps=1, speed=GARBAGE_TRUCK_STEP)
 
 SNOWMAN_BOXES = [
     (20, 30, 128, 163),
@@ -288,7 +326,7 @@ def _random_car_spots(parking_spots, use_spot_status, rng=None):
             if spot_id not in db_ids
             and spot_id not in RANDOM_CARS_EXCLUDED
             and get_spot_layout(spot_id) is not None]
-    count = min(shown + rng.randint(0, RANDOM_CARS_EXTRA_MAX), len(free))
+    count = min(shown + rng.randint(1, RANDOM_CARS_EXTRA_MAX), len(free))
     return rng.sample(free, count)
 
 
@@ -296,23 +334,30 @@ def _random_car_spots(parking_spots, use_spot_status, rng=None):
 class ParkingCarSelection:
     parking: tuple[tuple[int, int], ...] = ()  # (номер места, спрайт)
     queue: tuple[int, ...] = ()
+    reserved_spot_ids: tuple[int, ...] = ()
 
 
-def select_map_cars(parking_spots, queue_entries=(), use_spot_status=True, random_cars=True):
+def select_map_cars(parking_spots, queue_entries=(), use_spot_status=True, random_cars=True,
+                    reservations_data=None):
     """Одинаковые данные дают одинаковые декоративные машины на карте и в видео."""
     parking_spots = list(parking_spots)
     occupied = []
+    reserved = []
     for spot in parking_spots:
-        if _shows_driver_car(spot, use_spot_status) and get_spot_layout(spot.id) is not None:
+        if get_spot_layout(spot.id) is None:
+            continue
+        if _shows_driver_car(spot, use_spot_status):
             attributes = (spot.current_driver.attributes or {}) if spot.current_driver else {}
             occupied.append((spot.id, attributes.get("car_index", spot.current_driver_id % cars_count)))
+        elif get_status(None, reservations_data, spot, use_spot_status) == "reserved":
+            reserved.append(spot.id)
     occupied.sort()
     queue = tuple(car[0] for car in _queue_cars(list(queue_entries or ())))
     payload = repr((occupied, sorted(spot.id for spot in parking_spots), queue)).encode()
     rng = random.Random(int.from_bytes(hashlib.sha256(payload).digest()[:8], "big"))
     extra = [(spot_id, rng.randrange(cars_count)) for spot_id in
              (_random_car_spots(parking_spots, use_spot_status, rng=rng) if random_cars else ())]
-    return ParkingCarSelection(tuple(occupied + extra), queue)
+    return ParkingCarSelection(tuple(occupied + extra), queue, tuple(sorted(reserved)))
 
 
 def _parse_temp(temp):
@@ -526,7 +571,7 @@ async def generate_parking_map(parking_spots,
             ),
         )
 
-    selection = select_map_cars(parking_spots, queue_entries, use_spot_status, random_cars)
+    selection = select_map_cars(parking_spots, queue_entries, use_spot_status, random_cars, reservations_data)
     parked_cars = []
     for spot_id, car_index in selection.parking:
         _, _, car_x, car_y, car_rotate = get_spot_layout(spot_id)
@@ -556,6 +601,7 @@ async def generate_parking_map(parking_spots,
         _draw_spot_labels(overlay)
     _draw_spot_markings(overlay, winter_strength)
     _draw_queue_spot_markings(overlay, winter_strength)
+    draw_reservation_cones(overlay, selection.reserved_spot_ids)
     parked_cars.extend(_queue_cars(list(queue_entries or ())))
     for car_index, car_x, car_y, car_rotate in parked_cars:
         _draw_parked_car(
@@ -713,6 +759,36 @@ def _draw_spot_edges(draw, spot_id, x, y, w, h, color=(245, 245, 245, 190), widt
         draw.line((x + w, y + h, x, y + h), fill=color, width=width)
 
 
+@lru_cache(maxsize=1)
+def _traffic_cone():
+    """Маленький спрайт с резиновым основанием и светоотражающей полосой."""
+    cone = Image.new("RGBA", (24, 24))
+    draw = ImageDraw.Draw(cone)
+    draw.polygon([(3, 15), (14, 6), (23, 8), (20, 19), (9, 22)], fill=(12, 14, 20, 110))
+    draw.rounded_rectangle((1, 14, 20, 22), radius=2, fill="#241f22")
+    draw.rounded_rectangle((2, 14, 19, 20), radius=2, fill="#ed5413")
+    draw.line((3, 20, 18, 20), fill="#ffab49")
+    draw.polygon([(8, 2), (13, 2), (19, 18), (2, 18)], fill="#732514")
+    draw.polygon([(9, 3), (12, 3), (17, 17), (4, 17)], fill="#ff620e")
+    draw.polygon([(12, 4), (17, 17), (13, 17)], fill="#c2390d")
+    draw.polygon([(7, 8), (14, 8), (15, 12), (6, 12)], fill="#fffdf3")
+    draw.line((14, 8, 15, 12), fill="#b5c4d4")
+    draw.line((9, 3, 12, 3), fill="#ffbc59")
+    return cone
+
+
+def draw_reservation_cones(overlay, spot_ids):
+    for spot_id in spot_ids:
+        x, y, *_ = get_spot_layout(spot_id)
+        w, h = _spot_size(spot_id)
+        # Оставляем середину места под номер, в том числе в верхнем ряду.
+        if h > w:
+            pos = x + w // 2 - 11, y + h - 24
+        else:
+            pos = x + (w - 24 if _spot_opening(spot_id) == "right" else 2), y + h // 2 - 12
+        overlay.alpha_composite(_traffic_cone(), pos)
+
+
 def _draw_parked_car(
         overlay,
         car_index,
@@ -780,9 +856,10 @@ async def add_garbage_truck(
         winter_strength=0,
         sun_alpha=0,
         frost_seed=None,
+        frames=garbage_truck_frames,
 ):
     garbage_truck = get_car(GARBAGE_TRUCK_CAR_INDEX)
-    frame = garbage_truck_frames[frame_index % len(garbage_truck_frames)]
+    frame = frames[frame_index % len(frames)]
     garbage_truck = garbage_truck.rotate(frame[2], expand=True)
     if winter_strength > 0:
         garbage_truck = frost_car(garbage_truck, winter_strength, seed=frost_seed)
@@ -800,14 +877,12 @@ def get_status(driver: Driver, reservations_data, spot: ParkingSpot, use_spot_st
         return str(spot.status) + ("_me" if driver is not None and spot.current_driver_id == driver.id else "")
 
     # Проверка резерваций для текущего места
-    me = any(res.driver == driver for res in reservations_data.get(spot.id, []))
-    other = any(res.driver != driver for res in reservations_data.get(spot.id, []))
-    if other and not me:
-        return 'reserved'
-    elif me:
-        return 'my_reserved'
-    else:
+    reservations = (reservations_data or {}).get(spot.id)
+    if not reservations:
         return 'free_r'
+    if driver is not None and any(res.driver == driver for res in reservations):
+        return 'my_reserved'
+    return 'reserved'
 
 
 def create_diagonal_pattern(width, height, stripe_width=10, color1="red", color2="yellow"):
