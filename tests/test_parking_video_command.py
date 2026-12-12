@@ -17,7 +17,7 @@ from utils.map_generator import ParkingCarSelection
 def fake_message():
     return SimpleNamespace(
         chat=SimpleNamespace(id=42), bot=AsyncMock(),
-        answer=AsyncMock(), answer_video=AsyncMock(),
+        answer=AsyncMock(), answer_animation=AsyncMock(), answer_video=AsyncMock(),
     )
 
 
@@ -51,7 +51,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         for commands in (PRIVATE_COMMANDS, GROUP_COMMANDS):
             self.assertTrue(any(command.command == "parking_video" for command in commands))
 
-    async def test_sends_generated_video_in_background(self):
+    async def test_sends_generated_video_as_animation_in_background(self):
         message = fake_message()
         with (
             patch.object(handlers, "ChatActionSender"),
@@ -68,11 +68,12 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.call_args.args[2], self.selection)
         self.load_scene.assert_awaited_once()
         message.answer.assert_awaited_once()
-        message.answer_video.assert_awaited_once()
-        call = message.answer_video.call_args
+        message.answer_animation.assert_awaited_once()
+        message.answer_video.assert_not_awaited()
+        call = message.answer_animation.call_args
         self.assertEqual(call.args[0].data, b"encoded-mp4")
         self.assertEqual(call.args[0].filename, "parking.mp4")
-        self.assertTrue(call.kwargs["supports_streaming"])
+        self.assertNotIn("supports_streaming", call.kwargs)
         self.assertEqual(call.kwargs["duration"], 123)
         self.assertIsNone(handlers._video_task)
 
@@ -95,7 +96,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
             await handlers.parking_video_command(second, AsyncMock())
             worker.assert_awaited_once()
             self.assertIn("уже готовится", second.answer.call_args.args[0])
-            second.answer_video.assert_not_awaited()
+            second.answer_animation.assert_not_awaited()
             task = handlers._video_task
             release.set()
             await task
@@ -104,7 +105,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
         for fail_upload in (False, True):
             message = fake_message()
             if fail_upload:
-                message.answer_video.side_effect = OSError("upload failed")
+                message.answer_animation.side_effect = OSError("upload failed")
             with (
                 self.subTest(fail_upload=fail_upload),
                 patch.object(handlers, "ChatActionSender"),
@@ -138,7 +139,7 @@ class ParkingVideoCommandTests(unittest.IsolatedAsyncioTestCase):
             await started.wait()
             await handlers.stop_parking_video()
         self.assertTrue(cancel_events[0].is_set())
-        message.answer_video.assert_not_awaited()
+        message.answer_animation.assert_not_awaited()
 
 
 class ParkingVideoWorkerTests(unittest.TestCase):

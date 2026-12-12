@@ -7,8 +7,8 @@ from aiogram.filters import Command, or_f
 from aiogram.types import BufferedInputFile, Message
 from aiogram.utils.chat_action import ChatActionSender
 
-from services.parking_video_service import render_parking_video
 from services.parking_map_scene import load_parking_car_selection
+from services.parking_video_service import render_parking_video
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -29,10 +29,10 @@ async def _generate_and_send_video(message: Message, car_selection):
         await message.answer("Генерирую видео парковки. Это займёт некоторое время; пришлю его сюда, когда будет готово.")
         async with ChatActionSender(action="upload_video", chat_id=message.chat.id, bot=message.bot):
             video = await asyncio.to_thread(render_parking_video, cancel_event, car_selection)
-            await message.answer_video(
+            await message.answer_animation(
                 BufferedInputFile(video.data, filename="parking.mp4"),
                 caption="Видео парковки: заезд машин, очередь, мусоровоз и выезд.",
-                duration=video.duration, supports_streaming=True, request_timeout=180,
+                duration=video.duration, request_timeout=180,
             )
     except asyncio.CancelledError:
         cancel_event.set()

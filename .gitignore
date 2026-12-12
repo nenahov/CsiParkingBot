@@ -193,3 +193,6 @@ cython_debug/
 /migration/README
 /migration/script.py.mako
 /spot.py
+/pics/car49.svg
+/pics/car50.svg
+/race_demo.mp4
