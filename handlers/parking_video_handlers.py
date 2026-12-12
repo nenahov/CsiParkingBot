@@ -8,6 +8,7 @@ from aiogram.types import BufferedInputFile, Message
 from aiogram.utils.chat_action import ChatActionSender
 
 from services.parking_video_service import render_parking_video
+from services.parking_map_scene import load_parking_car_selection
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -22,12 +23,12 @@ def _video_finished(task):
         logger.error("Ошибка фоновой задачи видео парковки", exc_info=(type(error), error, error.__traceback__))
 
 
-async def _generate_and_send_video(message: Message):
+async def _generate_and_send_video(message: Message, car_selection):
     cancel_event = Event()
     try:
         await message.answer("Генерирую видео парковки. Это займёт некоторое время; пришлю его сюда, когда будет готово.")
         async with ChatActionSender(action="upload_video", chat_id=message.chat.id, bot=message.bot):
-            video = await asyncio.to_thread(render_parking_video, cancel_event)
+            video = await asyncio.to_thread(render_parking_video, cancel_event, car_selection)
             await message.answer_video(
                 BufferedInputFile(video.data, filename="parking.mp4"),
                 caption="Видео парковки: заезд машин, очередь, мусоровоз и выезд.",
@@ -47,13 +48,18 @@ async def _generate_and_send_video(message: Message):
     or_f(Command("parking_video"), F.text.regexp(r"(?i)^\s*видео\s+парковки\s*[.!]?\s*$")),
     flags={"check_driver": True},
 )
-async def parking_video_command(message: Message):
+async def parking_video_command(message: Message, session):
     global _video_task
     if _video_task is not None and not _video_task.done():
         await message.answer("Видео парковки уже готовится. Новую генерацию можно запустить после завершения.")
         return
+    car_selection = await load_parking_car_selection(session)
+    # Пока читали БД, другой запрос мог уже запустить генерацию.
+    if _video_task is not None and not _video_task.done():
+        await message.answer("Видео парковки уже готовится. Новую генерацию можно запустить после завершения.")
+        return
     # Задача не держит сессию БД обработчика и не блокирует обработку команд.
-    _video_task = asyncio.create_task(_generate_and_send_video(message), name="parking-video")
+    _video_task = asyncio.create_task(_generate_and_send_video(message, car_selection), name="parking-video")
     _video_task.add_done_callback(_video_finished)
 
 

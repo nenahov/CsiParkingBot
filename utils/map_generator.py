@@ -5,6 +5,7 @@ import random
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from dataclasses import dataclass
 
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
@@ -278,7 +279,8 @@ def _shows_driver_car(spot, use_spot_status):
             and spot.status in (SpotStatus.OCCUPIED, SpotStatus.OCCUPIED_WITHOUT_DEMAND))
 
 
-def _random_car_spots(parking_spots, use_spot_status):
+def _random_car_spots(parking_spots, use_spot_status, rng=None):
+    rng = rng or random
     shown = sum(1 for spot in parking_spots
                 if _shows_driver_car(spot, use_spot_status) and get_spot_layout(spot.id) is not None)
     db_ids = {spot.id for spot in parking_spots}
@@ -286,8 +288,31 @@ def _random_car_spots(parking_spots, use_spot_status):
             if spot_id not in db_ids
             and spot_id not in RANDOM_CARS_EXCLUDED
             and get_spot_layout(spot_id) is not None]
-    count = min(shown + random.randint(0, RANDOM_CARS_EXTRA_MAX), len(free))
-    return random.sample(free, count)
+    count = min(shown + rng.randint(0, RANDOM_CARS_EXTRA_MAX), len(free))
+    return rng.sample(free, count)
+
+
+@dataclass(frozen=True)
+class ParkingCarSelection:
+    parking: tuple[tuple[int, int], ...] = ()  # (номер места, спрайт)
+    queue: tuple[int, ...] = ()
+
+
+def select_map_cars(parking_spots, queue_entries=(), use_spot_status=True, random_cars=True):
+    """Одинаковые данные дают одинаковые декоративные машины на карте и в видео."""
+    parking_spots = list(parking_spots)
+    occupied = []
+    for spot in parking_spots:
+        if _shows_driver_car(spot, use_spot_status) and get_spot_layout(spot.id) is not None:
+            attributes = (spot.current_driver.attributes or {}) if spot.current_driver else {}
+            occupied.append((spot.id, attributes.get("car_index", spot.current_driver_id % cars_count)))
+    occupied.sort()
+    queue = tuple(car[0] for car in _queue_cars(list(queue_entries or ())))
+    payload = repr((occupied, sorted(spot.id for spot in parking_spots), queue)).encode()
+    rng = random.Random(int.from_bytes(hashlib.sha256(payload).digest()[:8], "big"))
+    extra = [(spot_id, rng.randrange(cars_count)) for spot_id in
+             (_random_car_spots(parking_spots, use_spot_status, rng=rng) if random_cars else ())]
+    return ParkingCarSelection(tuple(occupied + extra), queue)
 
 
 def _parse_temp(temp):
@@ -457,6 +482,8 @@ async def generate_parking_map(parking_spots,
                                random_cars: bool = True,
                                render_weather: bool = True):
     """Карта с погодной подложкой; time_of_day='day'/'night' переопределяет часы МСК."""
+    parking_spots = list(parking_spots)
+    queue_entries = list(queue_entries or ())
     overlay = Image.new("RGBA", parking_img.size, (0, 0, 0, 0))
     if weather_override is not None:
         temp, weather, desc = weather_override
@@ -499,10 +526,11 @@ async def generate_parking_map(parking_spots,
             ),
         )
 
+    selection = select_map_cars(parking_spots, queue_entries, use_spot_status, random_cars)
     parked_cars = []
-    for spot_id in (_random_car_spots(parking_spots, use_spot_status) if random_cars else ()):
+    for spot_id, car_index in selection.parking:
         _, _, car_x, car_y, car_rotate = get_spot_layout(spot_id)
-        parked_cars.append((random.randrange(cars_count), car_x, car_y, car_rotate))
+        parked_cars.append((car_index, car_x, car_y, car_rotate))
 
     # Отрисовка всех мест с учетом статусов
     for spot in parking_spots:
@@ -514,14 +542,7 @@ async def generate_parking_map(parking_spots,
         else:
             x, y, car_x, car_y, car_rotate = spot.x, spot.y, -1000, -1000, 0
 
-        if _shows_driver_car(spot, use_spot_status):
-            if spot.current_driver:
-                car_index = spot.current_driver.attributes.get("car_index", spot.current_driver_id % cars_count)
-            else:
-                car_index = spot.current_driver_id % cars_count
-
-            parked_cars.append((car_index, car_x, car_y, car_rotate))
-        else:
+        if not _shows_driver_car(spot, use_spot_status):
             # Создаем паттерн с диагональными полосами
             w, h = _spot_size(spot.id) if layout is not None else (spot.width + d_width, spot.height)
             pattern = create_diagonal_pattern(w, h,

@@ -11,15 +11,17 @@ from PIL import Image
 from scripts.parking_lifecycle_video import (
     LightningSchedule, ParkingLifecycleVideoPreview,
 )
-from utils.map_generator import ParkingWeatherRenderer
+from utils.map_generator import ParkingWeatherRenderer, ParkingCarSelection, get_spot_layout
 
 
 class ParkingLifecycleTests(unittest.TestCase):
     def test_default_vehicles_and_complete_phase_order(self):
         full = ParkingLifecycleVideoPreview()
-        self.assertEqual(len(full.parking_cars), 74)
-        self.assertEqual(len(full.queue_cars), 13)
-        self.assertEqual(len({car.key for car in full.parking_cars}), 74)
+        self.assertEqual(len(full.parking_cars), 0)
+        self.assertEqual(len(full.queue_cars), 0)
+        actual = ParkingLifecycleVideoPreview(car_selection=ParkingCarSelection(((1, 9), (28, 15)), (42,)))
+        self.assertEqual([(car.key, car.car_index) for car in actual.parking_cars], [("spot-1", 9), ("spot-28", 15)])
+        self.assertEqual([car.car_index for car in actual.queue_cars], [42])
 
         preview = ParkingLifecycleVideoPreview(
             spot_ids=(1, 18, 35, 52, 65, 66, 67, 68, 69, 74),
@@ -36,8 +38,8 @@ class ParkingLifecycleTests(unittest.TestCase):
         for state in states:
             keys = {car.key for car in state.parked}
             self.assertEqual(len(keys), len(state.parked))
-            if state.moving is not None:
-                self.assertNotIn(state.moving.key, keys)
+            for car, pose in state.moving:
+                self.assertNotIn(car.key, keys)
             if state.phase == "garbage_truck":
                 self.assertEqual(len(keys), 13)
             if state.phase == "queue_departures":
@@ -55,6 +57,45 @@ class ParkingLifecycleTests(unittest.TestCase):
             for left, right in zip(car.poses, car.poses[1:]):
                 self.assertLessEqual(((left[0] - right[0]) ** 2 + (left[1] - right[1]) ** 2) ** .5,
                                      preview.speed / preview.fps + 2)
+
+    def test_reverse_parking_keeps_front_toward_road(self):
+        import math
+        preview = ParkingLifecycleVideoPreview(spot_ids=(1, 18, 35, 52, 65, 66, 67, 68, 69, 74), queue_count=3)
+        for car in (*preview.parking_cars, *preview.queue_cars):
+            expected = get_spot_layout(int(car.key.split("-")[1]))[-1] if car.key.startswith("spot-") else 0
+            self.assertAlmostEqual(car.poses[-1][2], expected)
+            self.assertAlmostEqual(car.exit_poses[0][2], expected)
+            # После разворота движение направлено назад относительно капота.
+            for first, second in zip(car.poses[car.backing_start:], car.poses[car.backing_start + 1:]):
+                angle = math.radians(second[2])
+                dot = ((second[0] - first[0]) * -math.sin(angle) +
+                       (second[1] - first[1]) * -math.cos(angle))
+                self.assertLessEqual(dot, 0.1)
+
+    def test_arrivals_overlap_and_keep_launch_interval(self):
+        preview = ParkingLifecycleVideoPreview(spot_ids=(1, 7, 18), queue_count=2, fps=10, speed=700)
+        first_seen = {}
+        peak = 0
+        for index, state in enumerate(preview.iter_frames()):
+            if state.phase != "parking_arrivals":
+                continue
+            peak = max(peak, len(state.moving))
+            for car, pose in state.moving:
+                first_seen.setdefault(car.key, index)
+        times = list(first_seen.values())
+        self.assertGreater(peak, 1)
+        self.assertEqual([right - left for left, right in zip(times, times[1:])],
+                         [round(preview.fps * preview.launch_interval)] * 2)
+
+    def test_dense_traffic_finishes_without_blocking_entrance_or_parking_manoeuvres(self):
+        preview = ParkingLifecycleVideoPreview(spot_ids=range(1, 75), queue_count=13,
+                                               fps=10, speed=700)
+        maximum = 0
+        for state in preview.iter_frames():
+            maximum = max(maximum, len(state.moving))
+        self.assertEqual(state.phase, "empty_end")
+        self.assertEqual(state.parked, ())
+        self.assertGreater(maximum, 1)
 
     def test_lightning_cooldown_even_with_forced_thunderstorm(self):
         for fps in (10, 20, 60):
