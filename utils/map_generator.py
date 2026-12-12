@@ -359,6 +359,76 @@ def get_map_background(temp, weather, time_of_day=None):
         condition = "clear"
     return _load_map_background(condition, time_of_day)
 
+
+class ParkingWeatherRenderer:
+    """Неподвижные погодные слои и свежие осадки поверх произвольного кадра."""
+
+    @classmethod
+    async def create(cls, size, temp, weather, desc, time_of_day):
+        self = cls()
+        self.weather = dict(weather)
+        self.static_seed = _weather_static_seed(temp, weather, desc)
+        self.rain_count = weather.get("rain_drop_count", 0)
+        self.snow_count = weather.get("snow_count", 0)
+        self.frozen = (_parse_temp(temp) or 0) < 0
+        is_night = time_of_day == "night"
+        self.below_precipitation = Image.new("RGBA", size)
+        self.above_precipitation = Image.new("RGBA", size)
+        if self.snow_count > 0:
+            await add_snowman(self.below_precipitation, seed=self.static_seed)
+        is_fog = bool(weather.get("fog") or (
+            weather.get("num_clouds", 0) >= 40 and self.rain_count == 0 and self.snow_count == 0
+        ))
+        if weather.get("num_clouds", 0) > 0 and not is_fog:
+            clouds = get_clouds_layer(
+                self.below_precipitation,
+                num_clouds=weather["num_clouds"],
+                cloud_size_range=weather.get("cloud_size_range", (100, 200)),
+                opacity=weather.get("cloud_opacity", 100),
+                cloud_color=(100, 117, 148) if is_night else weather.get("cloud_color", (255, 255, 255)),
+                shadow_color=(24, 33, 53) if is_night else weather.get("shadow_color", (72, 88, 112)),
+                seed=self.static_seed + 7001,
+            )
+            self.below_precipitation = Image.alpha_composite(self.below_precipitation, clouds)
+        winter_strength = _winter_strength(temp, weather)
+        if winter_strength > 0:
+            sunny = not is_night and weather.get("sun_alpha", 0) > 0
+            self.above_precipitation = Image.alpha_composite(
+                self.above_precipitation,
+                make_winter_tint(size, winter_strength * (0.5 if sunny else 1.0)),
+            )
+        if is_fog:
+            self.above_precipitation = Image.alpha_composite(
+                self.above_precipitation, make_fog_layer(size, seed=self.static_seed + 5003),
+            )
+        icon = weather.get("icon", "")
+        if is_night:
+            icon = {"☀": "🌙", "⛅️": "☁️", "🌥️": "☁️", "🌦️": "🌧️"}.get(icon, icon)
+        _draw_temperature(self.above_precipitation, temp, icon)
+        return self
+
+    def render(self, scene, frame_index=None, lightning_chance=None):
+        """Не меняет исходный кадр; снег воспроизводим по номеру кадра."""
+        frame = Image.alpha_composite(scene, self.below_precipitation)
+        seed = None if frame_index is None else self.static_seed + frame_index * 1009
+        if self.rain_count > 0 and self.frozen:
+            frame = add_snow(
+                frame, snow_count=int(self.rain_count * FROST_SNOW_MULTIPLIER),
+                snow_size_range=(2, 3), seed=seed,
+            )
+        if self.snow_count > 0:
+            frame = add_snow(
+                frame, snow_count=int(self.snow_count * SNOWFALL_MULTIPLIER),
+                seed=None if seed is None else seed + 1,
+            )
+        if self.rain_count > 0 and not self.frozen:
+            chance = self.weather.get("lightning_chance", LIGHTNING_CHANCE)
+            frame = make_rain_layer(
+                frame, drop_count=self.rain_count,
+                lightning_chance=chance if lightning_chance is None else lightning_chance,
+            )
+        return Image.alpha_composite(frame, self.above_precipitation)
+
 try:
     temperature_font = ImageFont.truetype("arialbd.ttf", 68)
 except OSError:
@@ -383,7 +453,9 @@ async def generate_parking_map(parking_spots,
                                weather_override: tuple = None,
                                labels_above_cars: bool = False,
                                queue_entries=None,
-                               time_of_day: str = None):
+                               time_of_day: str = None,
+                               random_cars: bool = True,
+                               render_weather: bool = True):
     """Карта с погодной подложкой; time_of_day='day'/'night' переопределяет часы МСК."""
     overlay = Image.new("RGBA", parking_img.size, (0, 0, 0, 0))
     if weather_override is not None:
@@ -428,7 +500,7 @@ async def generate_parking_map(parking_spots,
         )
 
     parked_cars = []
-    for spot_id in _random_car_spots(parking_spots, use_spot_status):
+    for spot_id in (_random_car_spots(parking_spots, use_spot_status) if random_cars else ()):
         _, _, car_x, car_y, car_rotate = get_spot_layout(spot_id)
         parked_cars.append((random.randrange(cars_count), car_x, car_y, car_rotate))
 
@@ -488,67 +560,11 @@ async def generate_parking_map(parking_spots,
             frost_seed=static_seed + GARBAGE_TRUCK_CAR_INDEX,
         )
 
-    # Снеговик под облаками, хлопья и дождь — поверх
-    rain_drop_count = weather.get("rain_drop_count", 0)
-    snow_count = weather.get("snow_count", 0)
-    dynamic_seed = (
-        None
-        if frame_index is None
-        else static_seed + frame_index * 1009
-    )
-    if snow_count > 0:
-        overlay = await add_snowman(overlay, seed=static_seed)
-
-    is_fog = bool(
-        weather.get("fog")
-        or (
-                weather.get("num_clouds", 0) >= 40
-                and rain_drop_count == 0
-                and snow_count == 0
+    if render_weather:
+        weather_renderer = await ParkingWeatherRenderer.create(
+            overlay.size, temp, weather, desc, time_of_day,
         )
-    )
-    if weather.get("num_clouds", 0) > 0 and not is_fog:
-        cloud_layer = get_clouds_layer(
-            overlay,
-            num_clouds=weather.get("num_clouds", 0),
-            cloud_size_range=weather.get("cloud_size_range", (100, 200)),
-            opacity=weather.get("cloud_opacity", 100),
-            cloud_color=(100, 117, 148) if is_night else weather.get("cloud_color", (255, 255, 255)),
-            shadow_color=(24, 33, 53) if is_night else weather.get("shadow_color", (72, 88, 112)),
-            seed=static_seed + 7001,
-        )
-        overlay = Image.alpha_composite(overlay, cloud_layer)
-
-    if rain_drop_count > 0 and "-" in temp:
-        overlay = add_snow(overlay, snow_count=int(rain_drop_count * FROST_SNOW_MULTIPLIER),
-                           snow_size_range=(2, 3), seed=dynamic_seed)
-    if snow_count > 0:
-        overlay = add_snow(
-            overlay,
-            snow_count=int(snow_count * SNOWFALL_MULTIPLIER),
-            seed=None if dynamic_seed is None else dynamic_seed + 1,
-        )
-
-    # Дождь поверх облаков, иначе облака его закрывают
-    if rain_drop_count > 0 and "-" not in temp:
-        overlay = make_rain_layer(overlay, drop_count=rain_drop_count,
-                                  lightning_chance=weather.get("lightning_chance", LIGHTNING_CHANCE))
-
-    if winter_strength > 0:
-        tint_strength = winter_strength * (0.5 if sun_alpha > 0 else 1.0)
-        overlay = Image.alpha_composite(overlay, make_winter_tint(overlay.size, tint_strength))
-
-    if is_fog:
-        overlay = Image.alpha_composite(
-            overlay,
-            make_fog_layer(overlay.size, seed=static_seed + 5003),
-        )
-
-    # Температура и значок остаются читаемыми поверх любых погодных эффектов.
-    icon = weather.get("icon", "")
-    if is_night:
-        icon = {"☀": "🌙", "⛅️": "☁️", "🌥️": "☁️", "🌦️": "🌧️"}.get(icon, icon)
-    _draw_temperature(overlay, temp, icon)
+        overlay = weather_renderer.render(overlay, frame_index)
 
     result = Image.alpha_composite(background, overlay)
 

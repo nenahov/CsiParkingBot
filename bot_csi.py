@@ -9,7 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from config.database import create_database, db_pool, engine
 from handlers import main_handlers, reservation_handlers, map_handlers, user_handlers, queue_handlers, admin_handlers, \
     game_tetris_handlers, commands_handlers, settings_handlers, game_parking_handlers, game_race_handlers, \
-    achievements_handlers, shop_handlers, game_tic_tac_toe
+    achievements_handlers, shop_handlers, game_tic_tac_toe, parking_video_handlers
 from middlewares.admin_check import AdminCheckMiddleware
 from middlewares.db import DbSessionMiddleware
 from middlewares.driver_check import DriverCheckMiddleware
@@ -66,6 +66,7 @@ async def main():
     dp.callback_query.middleware(LockOperationMiddleware())
 
     dp.include_router(user_handlers.router)
+    dp.include_router(parking_video_handlers.router)
     dp.include_router(map_handlers.router)
     dp.include_router(reservation_handlers.router)
     dp.include_router(queue_handlers.router)
@@ -102,6 +103,7 @@ async def main():
                 await backup.close()
         finally:
             scheduler.shutdown(wait=False)
+            await parking_video_handlers.stop_parking_video()
             await bot.session.close()
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
-from moviepy.video.io.ffmpeg_writer import FFMPEG_VideoWriter
+from utils.video_writer import VideoWriter as FFMPEG_VideoWriter
 
 from utils.map_generator import add_garbage_truck, garbage_truck_frames, generate_parking_map
 

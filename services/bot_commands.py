@@ -17,6 +17,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="help", description="Помощь"),
     BotCommand(command="status", description="Мой статус"),
     BotCommand(command="map", description="Карта парковки"),
+    BotCommand(command="parking_video", description="Видео парковки"),
     BotCommand(command="queue", description="Очередь парковки"),
 ]
 
@@ -25,6 +26,7 @@ GROUP_COMMANDS = [
     BotCommand(command="status", description="Мой статус", is_ephemeral=True),
     BotCommand(command="help", description="Помощь"),
     BotCommand(command="map", description="Карта парковки"),
+    BotCommand(command="parking_video", description="Видео парковки"),
     BotCommand(command="queue", description="Очередь парковки"),
 ]
 
