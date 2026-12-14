@@ -26,12 +26,11 @@ def _video_finished(task):
 async def _generate_and_send_video(message: Message, car_selection, current_day):
     cancel_event = Event()
     try:
-        await message.answer("Генерирую видео парковки. Это займёт некоторое время; пришлю его сюда, когда будет готово.")
+        await message.answer("Генерирую видео парковки. Это займёт некоторое время.")
         async with ChatActionSender(action="upload_video", chat_id=message.chat.id, bot=message.bot):
             video = await asyncio.to_thread(render_parking_video, cancel_event, car_selection, current_day)
             await message.answer_animation(
                 BufferedInputFile(video.data, filename="parking.mp4"),
-                caption="Видео парковки: заезд машин, очередь, мусоровоз и выезд.",
                 duration=video.duration, request_timeout=180,
             )
     except asyncio.CancelledError:
