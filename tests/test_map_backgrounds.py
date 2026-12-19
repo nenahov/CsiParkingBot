@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from PIL import Image, ImageChops
+from PIL import Image
 
 from utils import map_generator as maps
 from utils.weather_generator import generate_weather_samples, make_snow_cover_layer
@@ -40,11 +40,7 @@ class MapBackgroundTests(unittest.TestCase):
                     result = maps.get_map_background(temp, weather, lighting)
                     filename = maps.MAP_BACKGROUND_FILES[condition, lighting]
                     with Image.open(Path("pics") / filename) as source:
-                        change = ImageChops.difference(result.convert("RGB"), source.convert("RGB"))
-                        # Разрешаем только продолжение дороги через старый бордюр.
-                        self.assertIsNotNone(change.crop((798, 1400, 806, 1455)).getbbox())
-                        change.paste(0, (750, 1390, 895, 1459))
-                        self.assertIsNone(change.getbbox())
+                        self.assertEqual(result, source.convert("RGBA"))
                     self.assertEqual(result.size, maps.parking_img.size)
         with patch.object(maps, "_map_time_of_day", return_value="night"):
             self.assertIs(maps.get_map_background("+12°", {}),

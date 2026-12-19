@@ -408,21 +408,6 @@ def _map_time_of_day(now=None):
     return "day" if MAP_DAY_START_HOUR <= now.hour < MAP_DAY_END_HOUR else "night"
 
 
-def _draw_entrance(background):
-    """Продлеваем проезд до правого края парковки на уровне маршрута y=1425."""
-    # Берём текстуру с той же полосы движения, сохраняя цвет, снег и мокрый
-    # асфальт конкретной подложки. Мягкие края стыкуются с дорогой с обеих сторон.
-    road = background.crop((510, 1393, 646, 1458))
-    mask = Image.new("L", road.size)
-    draw = ImageDraw.Draw(mask)
-    draw.rectangle((17, 0, 111, 64), fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(6))
-    # У верхнего тротуара продолжаем бордюр вдоль проезда.
-    curb = background.crop((712, 1362, 778, 1370))
-    background.paste(road, (754, 1393), mask)
-    background.paste(curb, (798, 1392))
-
-
 @lru_cache(maxsize=6)
 def _load_map_background(condition, time_of_day):
     path = Path(__file__).resolve().parent.parent / "pics" / MAP_BACKGROUND_FILES[condition, time_of_day]
@@ -430,7 +415,6 @@ def _load_map_background(condition, time_of_day):
         background = source.convert("RGBA")
     if background.size != parking_img.size:
         raise ValueError(f"Размер подложки {path.name}: {background.size}, ожидался {parking_img.size}")
-    _draw_entrance(background)
     return background
 
 
