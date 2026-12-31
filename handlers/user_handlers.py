@@ -5,7 +5,19 @@ from datetime import timedelta, datetime, date
 
 from aiogram import Router, F
 from aiogram.filters import Command, or_f
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardButton,
+    FSInputFile,
+    InputMediaPhoto,
+    InputRichMessage,
+    InputRichBlockPhoto,
+    InputRichBlockSlideshow,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    RichBlockCaption,
+)
 from aiogram.utils.formatting import Text, TextLink, Bold, as_marked_section, as_key_value
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +34,8 @@ from services.param_service import ParamService
 from services.parking_service import ParkingService
 from services.queue_service import QueueService
 from services.reservation_service import ReservationService
+from services.telegram_ui import answer_rich, edit_rich
+from utils.rich_ui import cell, heading, paragraph, table
 
 router = Router()
 
@@ -29,15 +43,90 @@ router = Router()
 @router.message(or_f(Command("status"), F.text.regexp(r"(?i)(.*мой статус)|(.*пока.* статус)")),
                 flags={"check_driver": True})
 async def show_status(message: Message, session: AsyncSession, driver: Driver, current_day, is_private):
-    content, builder = await get_status_message(driver, is_private, session, current_day)
-    await message.answer(**content.as_kwargs(), reply_markup=builder.as_markup())
+    _, builder = await get_status_message(driver, is_private, session, current_day)
+    rich_message, fallback = await get_status_rich_message(
+        driver, session, current_day
+    )
+    await answer_rich(
+        message,
+        rich_message,
+        personal=not is_private,
+        fallback_text=fallback,
+        reply_markup=builder.as_markup(),
+    )
 
 
 @router.callback_query(MyCallback.filter(F.action == "show-status"),
                        flags={"check_driver": True, "check_callback": True})
 async def show_status_callback(callback: CallbackQuery, session, driver, current_day, is_private):
-    content, builder = await get_status_message(driver, is_private, session, current_day)
-    await callback.message.edit_text(**content.as_kwargs(), reply_markup=builder.as_markup())
+    _, builder = await get_status_message(driver, is_private, session, current_day)
+    rich_message, fallback = await get_status_rich_message(
+        driver, session, current_day
+    )
+    await edit_rich(
+        callback,
+        rich_message,
+        personal=not is_private,
+        fallback_text=fallback,
+        reply_markup=builder.as_markup(),
+    )
+
+
+async def get_status_rich_message(driver: Driver, session, current_day):
+    """Собрать компактный персональный статус в native rich-формате."""
+
+    await session.commit()
+    await session.refresh(driver, ["reservations", "parking_spots", "current_spots"])
+    _, reservations = await ParkingService(session).get_spots_with_reservations(current_day)
+    in_queue = await QueueService(session).is_driver_in_queue(driver)
+    is_absent = driver.is_absent(current_day)
+    occupied_spots = driver.get_occupied_spots()
+
+    rows = [
+        [
+            cell("Параметр", header=True),
+            cell("Значение", header=True),
+        ]
+    ]
+
+    if occupied_spots:
+        occupied = ", ".join(str(spot.id) for spot in occupied_spots)
+    else:
+        occupied = "нет"
+    rows.append([cell("Сейчас"), cell(f"🅿️ {occupied}")])
+
+    if is_absent:
+        rows.append(
+            [
+                cell("Статус"),
+                cell(f"🫶 Не приеду до {driver.absent_until.strftime('%d.%m.%Y')}"),
+            ]
+        )
+    else:
+        rows.append([cell("Статус"), cell("🚗 Планирую приехать")])
+
+    reserved = []
+    for spot in driver.my_spots():
+        reserved.append(f"{spot.id}: {await get_spot_info(spot, reservations, session)}")
+    rows.append([cell("Закреплённые места"), cell("\n".join(reserved) if reserved else "нет")])
+    rows.append([cell("Очередь"), cell("🙋 стою в очереди" if in_queue else "не стою")])
+    rows.append([cell("Карма"), cell(f"{driver.get_karma()} 💟")])
+
+    blocks = [
+        heading(f"🪪 {driver.title}", size=1),
+        paragraph(driver.description),
+        table(rows),
+    ]
+
+    fallback = (
+        f"🪪 {driver.title}\n\n"
+        f"Сейчас: 🅿️ {occupied}\n"
+        f"Статус: {'не приеду до ' + driver.absent_until.strftime('%d.%m.%Y') if is_absent else 'планирую приехать'}\n"
+        f"Закреплённые места: {', '.join(reserved) if reserved else 'нет'}\n"
+        f"Очередь: {'да' if in_queue else 'нет'}\n"
+        f"Карма: {driver.get_karma()} 💟"
+    )
+    return InputRichMessage(blocks=blocks), fallback
 
 
 async def get_status_message(driver: Driver, is_private, session, current_day):
@@ -56,9 +145,6 @@ async def get_status_message(driver: Driver, is_private, session, current_day):
 
     builder = InlineKeyboardBuilder()
     keyboard_sizes = []
-    if driver.attributes.get("plus", -1) > -1:
-        add_button("🎲 Карма! 🆓", "plus-karma", driver.chat_id, builder)
-        keyboard_sizes.append(1)
     if is_absent:
         add_button("🏎️ Вернулся раньше...", "comeback", driver.chat_id, builder)
         keyboard_sizes.append(1)
@@ -78,6 +164,10 @@ async def get_status_message(driver: Driver, is_private, session, current_day):
         if in_queue:
             add_button(f"✋ Покинуть очередь{on_ts}", "leave-queue", driver.chat_id, builder)
             keyboard_sizes.append(1)
+
+    if driver.attributes.get("plus", -1) > -1:
+        add_button("🎲 Карма! 🆓", "plus-karma", driver.chat_id, builder, style='primary')
+        keyboard_sizes.append(1)
 
     if is_private:
         add_button("⚙️ Настройки...", "settings", driver.chat_id, builder)
@@ -146,12 +236,20 @@ async def get_spot_info(spot, reservations, session):
 
 
 @router.message(
-    F.text.regexp(r"(?i).*((уехал.*на|меня не будет|буду отсутствовать) (\d+) (день|дня|дней))").as_("match"),
+    F.text.regexp(r"(?i).*((уехал.*на|меня не будет|буду отсутствовать).* (\d+) .*(день|дня|дней))").as_("match"),
     flags={"check_driver": True})
 async def absent(message: Message, session: AsyncSession, driver: Driver, current_day, is_private, match: re.Match):
     days = int(match.group(3))  # Извлекаем количество дней
     await absent_x_days(days, driver, message, session, current_day, is_private)
 
+
+@router.message(
+    F.text.regexp(r"(?i).*меня не будет дней.* (\d+)").as_("match"),
+    flags={"check_driver": True})
+async def absent_week(message: Message, session: AsyncSession, driver: Driver, current_day, is_private,
+                      match: re.Match):
+    days = int(match.group(1))  # Извлекаем количество дней
+    await absent_x_days(days, driver, message, session, current_day, is_private)
 
 @router.message(
     or_f(Command("free"), F.text.regexp(r"(?i).*((не приеду сегодня)|(уже уехал))")), flags={"check_driver": True})
@@ -176,7 +274,7 @@ async def absent_handler(event, session, driver, current_day, is_private):
         if isinstance(event, CallbackQuery):
             await show_status_callback(event, session, driver, current_day, is_private)
         else:
-            await event.reply("Вы уже уехали. /status")
+            await send_alarm(event, "Вы уже уехали. /status", personal=not is_private)
         return
 
     current_week_day = current_day.weekday()  # 0-6 (пн-вс)
@@ -187,11 +285,11 @@ async def absent_handler(event, session, driver, current_day, is_private):
     builder = InlineKeyboardBuilder()
     add_button("🫶 На сутки", "absent-confirm", driver.chat_id, builder, day_num=1)
     add_button("❤️‍🔥 До конца недели", "absent-confirm", driver.chat_id, builder, day_num=7 - current_week_day)
-    builder.add(InlineKeyboardButton(text="🏝️ Буду отсутствовать N дней",
-                                     switch_inline_query_current_chat='Меня не будет <ЧИСЛО> дня/дней'))
+    builder.add(InlineKeyboardButton(text="🏝️ Буду отсутствовать несколько дней",
+                                     switch_inline_query_current_chat='Меня не будет дней 7'))
     add_button("⬅️ Назад", "show-status", driver.chat_id, builder)
     builder.adjust(1)
-    await send_reply(event, content, builder)
+    await send_reply(event, content, builder, personal=not is_private)
 
 
 @router.callback_query(MyCallback.filter(F.action == "absent-confirm"),
@@ -219,7 +317,11 @@ async def absent_x_days(days, driver: Driver, event, session, current_day, is_pr
         await queue_service.leave_queue(driver)
         await AuditService(session).log_action(driver.id, UserActionType.LEAVE_QUEUE, current_day,
                                                description=f"{driver.description} покинул очередь, т.к. уехал")
-    await send_alarm(event, f"Вы уехали до {date.strftime('%a %d.%m.%Y')}")
+    await send_alarm(
+        event,
+        f"Вы уехали до {date.strftime('%a %d.%m.%Y')}",
+        personal=not is_private,
+    )
     if isinstance(event, CallbackQuery):
         await show_status_callback(event, session, driver, current_day, is_private)
 
@@ -250,7 +352,7 @@ async def comeback(message: Message, session: AsyncSession, driver: Driver, curr
 
 @router.callback_query(MyCallback.filter(F.action == "comeback"),
                        flags={"check_driver": True, "check_callback": True})
-async def comeback_callback(callback: CallbackQuery, session: AsyncSession, driver: Driver, current_day):
+async def comeback_callback(callback: CallbackQuery, session, driver, current_day):
     await comeback_driver(driver, callback, session, current_day)
 
 
@@ -308,7 +410,14 @@ async def comeback_driver(driver, event, session, current_day):
 
     add_button("⬅️ Назад", "show-status", driver.chat_id, builder)
     builder.adjust(*sizes)
-    await send_reply(event, content, builder)
+    await send_reply(
+        event,
+        content,
+        builder,
+        personal=event.message.chat.type != "private"
+        if isinstance(event, CallbackQuery)
+        else event.chat.type != "private",
+    )
 
 
 @router.callback_query(MyCallback.filter(F.action == "try-occupy-my-spot"),
@@ -333,7 +442,7 @@ async def try_occupy_spot_callback(callback: CallbackQuery, callback_data: MyCal
                callback_data.spot_id)
     add_button("⬅️ Назад", "show-status", driver.chat_id, builder)
     builder.adjust(1)
-    await send_reply(callback, content, builder)
+    await send_reply(callback, content, builder, personal=not is_private)
 
 
 @router.callback_query(MyCallback.filter(F.action == "occupy-my-spot"),
@@ -398,20 +507,34 @@ async def occupy_spot(callback, callback_data, current_day, driver, is_private, 
 async def plus_karma_callback(callback: CallbackQuery, session: AsyncSession, driver: Driver, current_day, is_private):
     if driver.attributes.get("plus", -1) < 0:
         await callback.answer("❎ Вы не можете получить больше кармы.\n\nМожет завтра повезет.", show_alert=True)
-    else:
-        driver.attributes["plus"] = -1
-        if not is_private:
-            await callback.bot.send_message(chat_id=driver.chat_id, text="Розыгрыш кармы! /status")
-        data = await callback.bot.send_dice(chat_id=driver.chat_id, emoji=random.choice(['🎲', '🎯', '🏀', '⚽', '🎳']))
-        await session.commit()
         await show_status_callback(callback, session, driver, current_day, is_private)
-        await asyncio.sleep(5 if is_private else 13)
-        driver.attributes["karma"] = driver.get_karma() + data.dice.value
-        await AuditService(session).log_action(driver.id, UserActionType.DRAW_KARMA, current_day, data.dice.value,
-                                               f"Розыгрыш кармы для {driver.description}: +{data.dice.value}; стало {driver.attributes["karma"]}")
-        await session.commit()
-        await callback.answer(f"💟 Вы получили +{data.dice.value} в карму.\n\nЗавтра будет шанс получить еще.",
-                              show_alert=True)
+        return
+
+    # Если водитель не в отпуске и не в очереди, то должен сначала приехать или уехать, чтобы получить карму
+    param_service = ParamService(session)
+    is_working_day = ((await param_service.get_parameter("current_day_is_working_day", ""))
+                      .lower() in ("yes", "true", "t", "1"))
+    is_absent = driver.is_absent(current_day)
+    await session.refresh(driver, ["current_spots"])
+    occupied_spots = driver.get_occupied_spots()
+    in_queue = await QueueService(session).is_driver_in_queue(driver)
+    if is_working_day and not is_absent and not occupied_spots and not in_queue:
+        await callback.answer("⁉️ Чтобы получить карму, укажите приедете ли вы или нет.", show_alert=True)
+        return
+
+    driver.attributes["plus"] = -1
+    if not is_private:
+        await callback.bot.send_message(chat_id=driver.chat_id, text="Розыгрыш кармы! /status")
+    data = await callback.bot.send_dice(chat_id=driver.chat_id, emoji=random.choice(['🎲', '🎯', '🏀', '⚽', '🎳']))
+    await session.commit()
+    await show_status_callback(callback, session, driver, current_day, is_private)
+    await asyncio.sleep(5 if is_private else 13)
+    driver.attributes["karma"] = driver.get_karma() + data.dice.value
+    await AuditService(session).log_action(driver.id, UserActionType.DRAW_KARMA, current_day, data.dice.value,
+                                           f"Розыгрыш кармы для {driver.description}: +{data.dice.value}; стало {driver.attributes["karma"]}")
+    await session.commit()
+    await callback.answer(f"💟 Вы получили +{data.dice.value} в карму.\n\nЗавтра будет шанс получить еще.",
+                          show_alert=True)
 
     await show_status_callback(callback, session, driver, current_day, is_private)
 
@@ -432,3 +555,34 @@ async def check_spot(message: Message, session: AsyncSession, current_day, match
                                  marker="• ",
                                  )
     await send_reply(message, content, InlineKeyboardBuilder())
+
+
+@router.message(F.text.regexp(r"(?i).*слайды.*").as_("match"), flags={"check_driver": True})
+async def test_slides(message: Message, session: AsyncSession, current_day, match: re.Match):
+    slideshow = InputRichBlockSlideshow(
+        blocks=[
+            InputRichBlockPhoto(
+                photo=InputMediaPhoto(media=FSInputFile("pics/racing/photo_2025-05-11_00-49-29.jpg")),
+                caption=RichBlockCaption(text="Слайд 1: первый экран"),
+            ),
+            InputRichBlockPhoto(
+                photo=InputMediaPhoto(media=FSInputFile("pics/racing/photo_2025-05-11_00-49-49.jpg")),
+                caption=RichBlockCaption(text="Слайд 2: второй экран"),
+            ),
+            InputRichBlockPhoto(
+                photo=InputMediaPhoto(media=FSInputFile("pics/racing/photo_2025-05-11_00-50-47.jpg")),
+                caption=RichBlockCaption(text="Слайд 3: финальный экран"),
+            ),
+        ],
+        caption=RichBlockCaption(text="Демонстрация из трёх слайдов"),
+    )
+
+    rich_message = InputRichMessage(
+        blocks=[
+            InputRichBlockSectionHeading(text="Презентация товара", size=1),
+            slideshow,
+            InputRichBlockParagraph(text="Это одно rich-сообщение с несколькими слайдами."),
+        ]
+    )
+
+    await message.answer_rich(rich_message=rich_message)
